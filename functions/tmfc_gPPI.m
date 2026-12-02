@@ -1013,19 +1013,26 @@ function roi_beta = tmfc_gPPI_one_roi(tmfc,ROI_set_number,iSub,jROI,SPM,PPI_num,
 
     roi_beta = [];
 
+    % Use the same rWLS covariance model for all analysis types
+    if isRWLS
+        SPM.xVi.form = 'wls';
+        nScan = sum(SPM.nscan);
+        for jScan = 1:nScan
+            SPM.xVi.Vi{jScan} = sparse(nScan,nScan);
+            SPM.xVi.Vi{jScan}(jScan,jScan) = 1;
+        end
+    end
+
     % ROI-to-ROI-only 
     %----------------------------------------------------------------------
     if tmfc.defaults.analysis == 2
-        if isfield(SPM.xX,'W')
+        if ~isRWLS && isfield(SPM.xX,'W')
             SPM.xX = rmfield(SPM.xX,'W');
         end
-        if isfield(SPM.xVi,'V')
+        if ~isRWLS && isfield(SPM.xVi,'V')
             SPM.xVi = rmfield(SPM.xVi,'V');
         end
-        % In ROI-only mode preserve the covariance model specified by SPM.
-        % The legacy ROI-only path does not construct rWLS diagonal Vi.
-        useRWLSReML = strcmpi(SPM.xVi.form,'wls');
-        pKX = tmfc_gPPI_estimate(SPM,[],{},tmfc,fmriData,useRWLSReML);
+        pKX = tmfc_gPPI_estimate(SPM,[],{},tmfc,fmriData,isRWLS);
 
     % Seed-to-voxel  
     %----------------------------------------------------------------------
@@ -1045,14 +1052,6 @@ function roi_beta = tmfc_gPPI_one_roi(tmfc,ROI_set_number,iSub,jROI,SPM,PPI_num,
             mean_paths{c} = tmfc_gPPI_tmp_path(mean_paths{c});
         end
         % Estimate
-        if isRWLS
-            SPM.xVi.form = 'wls';
-            nScan = sum(SPM.nscan);
-            for jScan = 1:nScan
-                SPM.xVi.Vi{jScan} = sparse(nScan,nScan);
-                SPM.xVi.Vi{jScan}(jScan,jScan) = 1;
-            end
-        end
         pKX = tmfc_gPPI_estimate(SPM,beta_idx,beta_paths,tmfc,fmriData,isRWLS);
         % Mean over runs (session_mode = 'repeated')
         for c = 1:numel(mean_paths)

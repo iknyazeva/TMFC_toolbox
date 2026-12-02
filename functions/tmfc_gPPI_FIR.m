@@ -30,12 +30,17 @@ function [sub_check,contrasts] = tmfc_gPPI_FIR(tmfc,ROI_set_number,start_sub,end
 %
 %   tmfc.subjects.path     - Paths to individual SPM.mat files
 %   tmfc.subjects.name     - Subject names within the TMFC project
+%   tmfc.subjects.nScan    - Optional: SPM.nscan (scan counts per run, row vector)
+%   tmfc.subjects.nVox     - Optional: SPM.xVol.S (original GLM mask voxel count)
+%   tmfc.subjects.nSess    - Optional: number of SPM.Sess elements
 %   tmfc.project_path      - Path where all results will be saved
 %   tmfc.defaults.parallel - 0 or 1 (sequential or parallel computing)
-%   tmfc.defaults.headless - true or false (disable GUI and waitbars)
-%   tmfc.defaults.maxmem   - e.g. 2^31 = 2GB (how much RAM can be used)
-%   tmfc.defaults.ufp      - F-test threshold for ReML voxel selection
-%   
+%   tmfc.defaults.nWorkers - Requested maximum number of active workers (default: 4)
+%   tmfc.defaults.maxmem   - Memory budget in bytes (default: 2^32 = 4 GiB)
+%   tmfc.defaults.headless - True or false (disable GUI and waitbars)
+%   tmfc.defaults.ufp      - F-test p-threshold for ReML voxel selection
+%                            If no voxels pass, relax to 0.05 and then 1.
+%
 %   tmfc.defaults.analysis - 1 (Seed-to-voxel and ROI-to-ROI analyses)
 %                          - 2 (ROI-to-ROI analysis only)
 %                          - 3 (Seed-to-voxel analysis only)
@@ -131,6 +136,31 @@ function [sub_check,contrasts] = tmfc_gPPI_FIR(tmfc,ROI_set_number,start_sub,end
 %   tmfc.ROI_set(ROI_set_number).gPPI.conditions(6).name = 'Cond_B';
 %   tmfc.ROI_set(ROI_set_number).gPPI.conditions(6).file_name = '[Run_2]_[Cond_2]_[Cond_B]_[DispDeriv]';
 %
+% If GLMs contain parametric modulators, pmod selects the main condition or
+% the parametric modulator, and bf selects the basis function:
+%
+%   pmod = 1  main condition
+%   pmod = 2  first parametric modulator
+%   pmod = 3  second parametric modulator
+%
+% Example: first parametric modulator for Cond_B, canonical HRF:
+%
+%   tmfc.ROI_set(ROI_set_number).gPPI.conditions(7).sess   = 2;
+%   tmfc.ROI_set(ROI_set_number).gPPI.conditions(7).number = 2;
+%   tmfc.ROI_set(ROI_set_number).gPPI.conditions(7).pmod   = 2;
+%   tmfc.ROI_set(ROI_set_number).gPPI.conditions(7).bf     = 1;
+%   tmfc.ROI_set(ROI_set_number).gPPI.conditions(7).name = 'Cond_BxModulator1^1';
+%   tmfc.ROI_set(ROI_set_number).gPPI.conditions(7).file_name = '[Run_2]_[Cond_2]_[Cond_BxModulator1^1]';
+%
+% Example: first parametric modulator for Cond_B, time derivative:
+%
+%   tmfc.ROI_set(ROI_set_number).gPPI.conditions(8).sess   = 2;
+%   tmfc.ROI_set(ROI_set_number).gPPI.conditions(8).number = 2;
+%   tmfc.ROI_set(ROI_set_number).gPPI.conditions(8).pmod   = 2;
+%   tmfc.ROI_set(ROI_set_number).gPPI.conditions(8).bf     = 2;
+%   tmfc.ROI_set(ROI_set_number).gPPI.conditions(8).name = 'Cond_BxModulator1^1';
+%   tmfc.ROI_set(ROI_set_number).gPPI.conditions(8).file_name = '[Run_2]_[Cond_2]_[Cond_BxModulator1^1]_[TimeDeriv]';
+%
 % Example of the ROI set (see tmfc_select_ROIs_GUI and tmfc_create_ROI_set):
 %
 %   tmfc.ROI_set(1).set_name = 'two_ROIs';
@@ -141,12 +171,12 @@ function [sub_check,contrasts] = tmfc_gPPI_FIR(tmfc,ROI_set_number,start_sub,end
 %   tmfc.ROI_set(1).ROIs(1).path_masked(2).subjects = '...\Subject_0002\ROI_1_masked.nii';
 %
 % FORMAT [sub_check,contrasts] = tmfc_gPPI_FIR(tmfc,ROI_set_number,start_sub,end_sub)
-% Process an inclusive subject range (e.g. for independent HPC jobs).
+% Process a specified range of subjects (inclusive).
 %
 %   tmfc           - As above
 %   ROI_set_number - Number of the ROI set in the tmfc structure
 %   start_sub      - First subject to process (default: 1)
-%   end_sub        - Last subject to process (default: final subject)
+%   end_sub        - Last subject to process (default: last subject)
 %
 % =========================================================================
 % Copyright (C) 2026 Ruslan Masharipov
@@ -196,7 +226,7 @@ if nargin < 4 && start_sub > 1
     sub_check(1:start_sub) = 1; % Preserve legacy behavior
 end
 
-% Prepare gPPI FIR folders
+% Prepare gPPI-FIR folders
 if tmfc.defaults.analysis == 1 || tmfc.defaults.analysis == 2
     if ~isdir(fullfile(tmfc.project_path,'ROI_sets',tmfc.ROI_set(ROI_set_number).set_name,'gPPI_FIR','ROI_to_ROI'))
         mkdir(fullfile(tmfc.project_path,'ROI_sets',tmfc.ROI_set(ROI_set_number).set_name,'gPPI_FIR','ROI_to_ROI','asymmetrical'));
@@ -222,23 +252,158 @@ end
 spm('defaults','fmri');
 spm_get_defaults('cmdline',true);
 
-% Initialize parfor
+% Select the parallelization strategy before opening a pool
 useParROI = false;
 useParSub = false;
-hasPCT = (exist('parfor','builtin')==5) && license('test','Distrib_Computing_Toolbox');
-if tmfc.defaults.parallel==1 && hasPCT
+nW = 4;
+if ~isfield(tmfc.defaults,'maxmem') || isempty(tmfc.defaults.maxmem)
+    tmfc.defaults.maxmem = 2^32;
+end
+validateattributes(tmfc.defaults.maxmem,{'numeric'},{'real','finite','scalar','positive'});
+maxmem = double(tmfc.defaults.maxmem);
+cacheBytes = [];
+mode = 'SEQ';
+if tmfc.defaults.parallel == 1
+    if ~isfield(tmfc.defaults,'nWorkers') || isempty(tmfc.defaults.nWorkers)
+        tmfc.defaults.nWorkers = 4;
+    end
+    validateattributes(tmfc.defaults.nWorkers,{'numeric'},{'real','finite','scalar','integer','positive'});
+    nW = double(tmfc.defaults.nWorkers);
+    hasPCT = (exist('parfor','builtin')==5) && license('test','Distrib_Computing_Toolbox');
+    if ~hasPCT
+        warning('tmfc_gPPI_FIR:NoPCT', 'Parallel Computing Toolbox is unavailable. Switching to sequential computations.');
+    elseif nW > 1 && (nSubRun > 1 || nROI > 1)
+        % Estimate the workload and the retained cache of the requested subjects.
+        % Use only the runs actually selected in strict mode, except for a
+        % concatenated design (the original gPPI-FIR specification uses all scans).
+        cost = zeros(1,nSubRun);
+        hasMetadata = all(isfield(tmfc.subjects,{'nScan','nVox','nSess'}));
+        printed = false;
+        for k = 1:nSubRun
+            iSub = start_sub+k-1;
+            subject = tmfc.subjects(iSub);
+            useMetadata = false;
+            if hasMetadata
+                scans = subject.nScan;
+                nVox = subject.nVox;
+                nSessOriginal = subject.nSess;
+                useMetadata = isnumeric(scans) && isreal(scans) && ...
+                    isrow(scans) && ~isempty(scans) && ...
+                    all(isfinite(scans) & scans > 0 & scans == fix(scans)) && ...
+                    isnumeric(nVox) && isreal(nVox) && isscalar(nVox) && ...
+                    isfinite(nVox) && nVox > 0 && nVox == fix(nVox) && ...
+                    isnumeric(nSessOriginal) && isreal(nSessOriginal) && ...
+                    isscalar(nSessOriginal) && isfinite(nSessOriginal) && ...
+                    nSessOriginal > 0 && nSessOriginal == fix(nSessOriginal);
+            end
+            if useMetadata
+                if strcmp(session_mode,'strict') && numel(scans) == nSessOriginal
+                    nScan = sum(double(scans(unique([cond_list.sess]))));
+                else
+                    nScan = sum(double(scans));
+                end
+                nVox = double(nVox);
+            else
+                % Backward compatibility: read metadata only for subjects
+                % without valid stored values. Do not modify the project.
+                if ~printed
+                    fprintf('Estimating subject workload and cache requirements.\n');
+                    printed = true;
+                end
+                tmp = load(subject.path,'SPM');
+                SPM0 = tmp.SPM;
+                if strcmp(session_mode,'strict') && size(SPM0.nscan,2) == size(SPM0.Sess,2)
+                    nScan = sum(SPM0.nscan(unique([cond_list.sess])));
+                else
+                    nScan = sum(SPM0.nscan);
+                end
+                nVox = NaN;
+                if isfield(SPM0,'xVol')
+                    if isfield(SPM0.xVol,'S') && isscalar(SPM0.xVol.S)
+                        nVox = double(SPM0.xVol.S);
+                    elseif isfield(SPM0.xVol,'XYZ')
+                        nVox = size(SPM0.xVol.XYZ,2);
+                    end
+                end
+                clear tmp SPM0
+            end
+            cost(k) = double(nScan)*nVox;
+        end
+        if any(~isfinite(cost) | cost <= 0)
+            warning('tmfc_gPPI_FIR:UnknownWorkload','Cannot estimate subject workload from SPM.mat. Switching to sequential computations.');
+        else
+            % Two double matrices (Y and KY): 16 bytes per scan/voxel.
+            % tmfc_gPPI_FIR_cache retains them only within half of maxmem.
+            cacheBytes = 16*cost;
+            cached = cacheBytes <= maxmem/2;
+            cacheBytes(~cached) = 0;
+
+            % Approximate subject-level scheduling in the original order
+            loads = zeros(1,min(nW,nSubRun));
+            for k = 1:nSubRun
+                [~,j] = min(loads);
+                loads(j) = loads(j)+cost(k);
+            end
+            L = sum(cost)/max(loads);
+            homogeneous = max(cost)/min(cost) <= 1.2;
+            if all(cached)
+                if nSubRun > 1 && ((L >= 1.8 && nROI <= 3) || (L >= 2.8 && nROI <= 12) || (L >= 2.8 && homogeneous) || L >= 4)
+                    useParSub = true;
+                elseif nROI > 1 && ((nW >= 4 && nROI >= 120) || (nW >= 6 && nROI >= 60))
+                    useParROI = true;
+                end
+            elseif any(cached)
+                useParSub = nSubRun > 1 && L >= 4;
+                useParROI = ~useParSub && nROI > 1;
+            else
+                useParSub = nSubRun > 1 && L/nW >= 0.7;
+                useParROI = ~useParSub && nROI > 1;
+            end
+            if useParSub
+                mode = 'PAR_SUB';
+            elseif useParROI
+                mode = 'PAR_ROI';
+            end
+            fprintf('gPPI-FIR: %s; cached subjects (estimated): %d/%d; L = %.2f; requested workers: %d.\n',mode,nnz(cached),nSubRun,L,nW);
+        end
+    end
+end
+
+% Check memory only for the selected parallel strategy. Do not open a pool
+% for SEQ. A larger existing process pool can be reused with a parfor limit.
+if useParSub || useParROI
     p = gcp('nocreate');
     if isempty(p)
-        parpool;
-        p = gcp('nocreate');
-    end
-    nW = p.NumWorkers;
-    % Single ROI, many subjects - parallelize over subjects
-    % Many ROIs - parallelize over ROIs
-    if (nSubRun >= nW) && (nROI < nW)
-        useParSub = true;
+        localPool = true; % A new pool is explicitly started on the local PC
     else
-        useParROI  = (nROI >= nW);
+        tmfc_gPPI_FIR_validate_pool(p,nW);
+        localPool = isa(p.Cluster,'parallel.cluster.Local');
+    end
+    if useParSub
+        nActive = min(nW,nSubRun);
+        sortedCache = sort(cacheBytes,'descend');
+        estimatedCache = sum(sortedCache(1:nActive));
+        estimatedBudget = nActive*maxmem;
+    else
+        nActive = min(nW,nROI);
+        estimatedCache = (nActive+1)*max(cacheBytes);
+        estimatedBudget = nActive*maxmem+max(cacheBytes);
+    end
+    if localPool
+        warned = tmfc_gPPI_FIR_check_ram(estimatedCache,estimatedBudget,nActive,maxmem,showGUI,false);
+    else
+        warning('tmfc_gPPI_FIR:RemoteRAM','RAM preflight is unavailable for the existing non-local pool.');
+    end
+    if isempty(p)
+        p = tmfc_gPPI_FIR_ensure_pool(nW);
+        try
+            % The newly started worker processes already occupy physical RAM
+            tmfc_gPPI_FIR_check_ram(estimatedCache,estimatedBudget,nActive,maxmem,showGUI,warned);
+        catch ME
+            % Close only the pool created by this invocation if preflight fails
+            try, delete(p); end
+            rethrow(ME);
+        end
     end
 end
 
@@ -277,7 +442,7 @@ end
 if ~useParSub
     % ===================== Subjects: sequential ==========================  
     for iSub = start_sub:end_sub
-        sub_check(iSub) = tmfc_gPPI_FIR_one_sub(tmfc,ROI_set_number,iSub,cond_list,nCond,nROI,useParROI);
+        sub_check(iSub) = tmfc_gPPI_FIR_one_sub(tmfc,ROI_set_number,iSub,cond_list,nCond,nROI,useParROI,nW);
         
         % Update waitbar
         if showGUI
@@ -295,8 +460,8 @@ if ~useParSub
     end
 else
     % ====================== Subjects: parallel ===========================
-    parfor iSub = start_sub:end_sub
-        sub_check(iSub) = tmfc_gPPI_FIR_one_sub(tmfc,ROI_set_number,iSub,cond_list,nCond,nROI,false);
+    parfor (iSub = start_sub:end_sub,nW)
+        sub_check(iSub) = tmfc_gPPI_FIR_one_sub(tmfc,ROI_set_number,iSub,cond_list,nCond,nROI,false,nW);
         if showGUI
             try, send(D,[]); end
         end
@@ -348,7 +513,7 @@ end
 %--------------------------------------------------------------------------
 % gPPI-FIR for one subject
 %--------------------------------------------------------------------------
-function ok = tmfc_gPPI_FIR_one_sub(tmfc,ROI_set_number,iSub,cond_list,nCond,nROI,useParROI)
+function ok = tmfc_gPPI_FIR_one_sub(tmfc,ROI_set_number,iSub,cond_list,nCond,nROI,useParROI,nW)
 
     ok = 0;
 
@@ -591,7 +756,7 @@ function ok = tmfc_gPPI_FIR_one_sub(tmfc,ROI_set_number,iSub,cond_list,nCond,nRO
 
     %=====================[ Estimate gPPI-FIR GLM ]========================
     tmfc_gPPI_FIR_run_estimation(tmfc,ROI_set_number,iSub,designs, ...
-        PPI_num,cond_in_sess,sess_num,cond_list,Y,rWLS,useParROI);
+        PPI_num,cond_in_sess,sess_num,cond_list,Y,rWLS,useParROI,nW);
 
     ok = 1;
 end
@@ -616,7 +781,7 @@ function designs = tmfc_gPPI_FIR_design(batch,concat_scans)
     end
     
     function SPM = reuse_design(template,job)
-    % Reuse HRF/task design, filtering, covariance, headers and global scaling
+    % Reuse FIR/task design, filtering, covariance, headers and global scaling
     % Only the ROI-dependent nuisance (PPI, PHYS) columns are replaced
     SPM = template;
     if numel(job.sess) ~= numel(SPM.Sess)
@@ -656,7 +821,7 @@ end
 %--------------------------------------------------------------------------
 % Run gPPI-FIR GLM estimation for all ROIs
 %--------------------------------------------------------------------------
-function tmfc_gPPI_FIR_run_estimation(tmfc,ROI_set_number,iSub,designs,PPI_num,cond_in_sess,sess_num,cond_list,Y,rWLS,useParROI)
+function tmfc_gPPI_FIR_run_estimation(tmfc,ROI_set_number,iSub,designs,PPI_num,cond_in_sess,sess_num,cond_list,Y,rWLS,useParROI,nW)
 
     nROI = numel(designs);
     need_Y = tmfc.defaults.analysis == 1 || tmfc.defaults.analysis == 2;
@@ -677,16 +842,37 @@ function tmfc_gPPI_FIR_run_estimation(tmfc,ROI_set_number,iSub,designs,PPI_num,c
     % Remove previous completion indicators to prevent false GUI progress
     tmfc_gPPI_FIR_invalidate_progress(tmfc,ROI_set_number,iSub,numel(cond_list));
     
+    % Cache functional data once per subject and reuse across ROI GLMs.
+    % If the data exceed maxmem, retain voxel indices and stream in chunks.
+    fmriData = tmfc_gPPI_FIR_cache(designs{1},tmfc.defaults.maxmem);
+
     % Run estimation
     if useParROI
-        parfor jROI = 1:nROI
+        % Reopen the requested pool if it expired during subject preparation
+        p = tmfc_gPPI_FIR_ensure_pool(nW);
+        % The client already holds the actual cache. Check the additional
+        % copies required by active local process workers before broadcasting.
+        if fmriData.cached && isa(p.Cluster,'parallel.cluster.Local')
+            actualCache = 0;
+            for b = 1:numel(fmriData.blocks)
+                actualCache = actualCache + 8*(numel(fmriData.blocks(b).Y) + numel(fmriData.blocks(b).KY));
+            end
+            availableRAM = tmfc_gPPI_FIR_available_ram();
+            if isfinite(availableRAM) && min(nW,nROI)*actualCache > availableRAM
+                error('tmfc_gPPI_FIR:InsufficientRAM', ...
+                    ['Actual cache copies for PAR_ROI require approximately %.2f GiB; ' ...
+                     'only %.2f GiB physical RAM is available. Reduce nWorkers or maxmem.'], ...
+                    min(nW,nROI)*actualCache/2^30,availableRAM/2^30);
+            end
+        end
+        parfor (jROI = 1:nROI,nW)
             roi_beta{jROI} = tmfc_gPPI_FIR_one_roi(tmfc,ROI_set_number,iSub,jROI, ...
-                designs{jROI},PPI_num,cond_in_sess,sess_num,cond_list,Y,rWLS);
+                designs{jROI},PPI_num,cond_in_sess,sess_num,cond_list,Y,rWLS,fmriData);
         end
     else
         for jROI = 1:nROI
             roi_beta{jROI} = tmfc_gPPI_FIR_one_roi(tmfc,ROI_set_number,iSub,jROI, ...
-                designs{jROI},PPI_num,cond_in_sess,sess_num,cond_list,Y,rWLS);
+                designs{jROI},PPI_num,cond_in_sess,sess_num,cond_list,Y,rWLS,fmriData);
         end
     end
     
@@ -711,32 +897,140 @@ function tmfc_gPPI_FIR_run_estimation(tmfc,ROI_set_number,iSub,designs,PPI_num,c
 end
 
 %--------------------------------------------------------------------------
+% Cache functional data for all ROI GLMs of the current subject
+%--------------------------------------------------------------------------
+function fmriData = tmfc_gPPI_FIR_cache(SPM,maxmem)
+    V = SPM.xY.VY;
+    for j=1:numel(V)
+        if ~spm_existfile(V(j).fname)
+            error('tmfc_gPPI_FIR:MissingFile','File not found: %s',V(j).fname);
+        end
+        if ~spm_mesh_detect(V)
+            V(j).private.dat.scl_slope = V(j).pinfo(1);
+            V(j).private.dat.scl_inter = V(j).pinfo(2);
+        end
+    end
+    spm_check_orientations(V);
+    fmriData.V = V;
+    fmriData.dim = V(1).dim;
+    fmriData.mat = V(1).mat;
+    fmriData.nscan = numel(V);
+    fmriData.K = SPM.xX.K;
+    fmriData.TH = SPM.xM.TH;
+    fmriData.implicit = SPM.xM.I;
+    if isempty(SPM.xM.VM)
+        fmriData.maskFiles = {};
+    else
+        fmriData.maskFiles = {SPM.xM.VM.fname};
+    end
+    fmriData.nanrep = spm_type(V(1).dt(1),'nanrep');
+    if numel(fmriData.TH) ~= fmriData.nscan
+        error('tmfc_gPPI_FIR:Threshold','Mask thresholds do not match scan count.');
+    end
+
+    % Explicit masks are common to all ROI designs
+    mask = true(fmriData.dim);
+    for m=1:numel(SPM.xM.VM)
+        VM = SPM.xM.VM(m);
+        if ~(isfield(SPM,'xVol') && isfield(SPM.xVol,'G'))
+            C = spm_bsplinc(VM,[0 0 0 0 0 0]');
+            v = true(fmriData.dim);
+            [x1,x2] = ndgrid(1:fmriData.dim(1),1:fmriData.dim(2));
+            M2 = inv(fmriData.mat\VM.mat);
+            for z=1:fmriData.dim(3)
+                y1 = M2(1,1)*x1+M2(1,2)*x2+(M2(1,3)*z+M2(1,4));
+                y2 = M2(2,1)*x1+M2(2,2)*x2+(M2(2,3)*z+M2(2,4));
+                y3 = M2(3,1)*x1+M2(3,2)*x2+(M2(3,3)*z+M2(3,4));
+                v(:,:,z) = spm_bsplins(C,y1,y2,y3,[0 0 0 0 0 0]') > 0;
+            end
+        elseif spm_mesh_detect(VM)
+            v = full(VM.private.cdata) > 0;
+        else
+            v = spm_mesh_project(gifti(SPM.xVol.G),VM) > 0;
+        end
+        mask = mask & reshape(v,size(mask));
+    end
+
+    % Reserve RAM for intermediate arrays and ReML estimation
+    n = fmriData.nscan;
+    chunkVox = floor(maxmem/(8*n*8));
+    if chunkVox < 1
+        error('tmfc_gPPI_FIR:Memory','maxmem is too small for one voxel time series.');
+    end
+    N = prod(fmriData.dim);
+    chunkVox = min(chunkVox,N);
+    nChunks = ceil(N/chunkVox);
+    fmriData.blocks = repmat(struct('indices',[],'range',[],'Y',[],'KY',[]),nChunks,1);
+    fmriData.inmask = 0;
+    cachedBytes = 0;
+    cacheLimit = 0.5*maxmem;
+    keepCache = true;
+    for b=1:nChunks
+        ix = (b-1)*chunkVox+1:min(b*chunkVox,N);
+        cmask = mask(ix);
+        Y = zeros(n,numel(ix));
+        for j=1:n
+            if ~any(cmask), break; end
+            Y(j,cmask) = spm_data_read(V(j),ix(cmask));
+            cmask(cmask) = Y(j,cmask) > fmriData.TH(j);
+            if fmriData.implicit && ~fmriData.nanrep && fmriData.TH(j) < 0
+                cmask(cmask) = abs(Y(j,cmask)) > eps;
+            end
+        end
+        cmask(cmask) = any(diff(Y(:,cmask),1));
+        fmriData.blocks(b).indices = ix(cmask);
+        fmriData.blocks(b).range = ix;
+        fmriData.inmask = fmriData.inmask + nnz(cmask);
+        if keepCache
+            cachedBytes = cachedBytes + 16*n*nnz(cmask);
+            if cachedBytes <= cacheLimit
+                fmriData.blocks(b).Y = Y(:,cmask);
+                fmriData.blocks(b).KY = spm_filter(fmriData.K,fmriData.blocks(b).Y);
+            else
+                keepCache = false;
+                for q=1:b
+                    fmriData.blocks(q).Y = [];
+                    fmriData.blocks(q).KY = [];
+                end
+            end
+        end
+    end
+    if fmriData.inmask == 0
+        error('tmfc_gPPI_FIR:EmptyMask','Please check your data: there are no in-mask voxels.');
+    end
+    fmriData.cached = keepCache;
+    if ~keepCache
+        fprintf('gPPI-FIR: memory budget exceeded; using streaming chunks (slower I/O).\n');
+    end
+end
+
+%--------------------------------------------------------------------------
 % Estimate gPPI-FIR GLM for a single ROI
 %--------------------------------------------------------------------------
-function roi_beta = tmfc_gPPI_FIR_one_roi(tmfc,ROI_set_number,iSub,jROI,SPM,PPI_num,cond_in_sess,sess_num,cond_list,Y,isRWLS)
+function roi_beta = tmfc_gPPI_FIR_one_roi(tmfc,ROI_set_number,iSub,jROI,SPM,PPI_num,cond_in_sess,sess_num,cond_list,Y,isRWLS,fmriData)
 
     roi_beta = [];
+
+    % Use the same rWLS covariance model for all analysis types
+    if isRWLS
+        SPM.xVi.form = 'wls';
+        nScan = sum(SPM.nscan);
+        for jScan = 1:nScan
+            SPM.xVi.Vi{jScan} = sparse(nScan,nScan);
+            SPM.xVi.Vi{jScan}(jScan,jScan) = 1;
+        end
+    end
 
     % ROI-to-ROI-only 
     %----------------------------------------------------------------------
     if tmfc.defaults.analysis == 2
-        xX = SPM.xX;
-        if isfield(SPM.xX,'W')
+        if ~isRWLS && isfield(SPM.xX,'W')
             SPM.xX = rmfield(SPM.xX,'W');
         end
-        if isfield(SPM.xVi,'V')
+        if ~isRWLS && isfield(SPM.xVi,'V')
             SPM.xVi = rmfield(SPM.xVi,'V');
         end
-        if ~isRWLS
-            xVi = tmfc_spm_est_non_sphericity(SPM,tmfc);
-        else
-            xVi = tmfc_spm_rwls_est_non_sphericity(SPM,tmfc);
-        end
-        W = spm_sqrtm(spm_inv(xVi.V));
-        W = W.*(abs(W) > 1e-6);
-        xKXs = spm_sp('Set',spm_filter(xX.K,W*xX.X));
-        xKXs.X = full(xKXs.X);
-        pKX = spm_sp('x-',xKXs);
+        pKX = tmfc_gPPI_estimate(SPM,[],{},tmfc,fmriData,isRWLS);
 
     % Seed-to-voxel  
     %----------------------------------------------------------------------
@@ -756,17 +1050,7 @@ function roi_beta = tmfc_gPPI_FIR_one_roi(tmfc,ROI_set_number,iSub,jROI,SPM,PPI_
             mean_paths{c} = tmfc_gPPI_FIR_tmp_path(mean_paths{c});
         end
         % Estimate
-        if isRWLS
-            SPM.xVi.form = 'wls';
-            nScan = sum(SPM.nscan);
-            for jScan = 1:nScan
-                SPM.xVi.Vi{jScan} = sparse(nScan,nScan);
-                SPM.xVi.Vi{jScan}(jScan,jScan) = 1;
-            end
-            pKX = tmfc_gPPI_estimate_rwls(SPM,beta_idx,beta_paths,tmfc);
-        else
-            pKX = tmfc_gPPI_estimate(SPM,beta_idx,beta_paths,tmfc);
-        end
+        pKX = tmfc_gPPI_estimate(SPM,beta_idx,beta_paths,tmfc,fmriData,isRWLS);
         % Mean over runs (session_mode = 'repeated')
         for c = 1:numel(mean_paths)
             if isempty(mean_paths{c}), continue; end
@@ -790,7 +1074,7 @@ function roi_beta = tmfc_gPPI_FIR_one_roi(tmfc,ROI_set_number,iSub,jROI,SPM,PPI_
 end
 
 %--------------------------------------------------------------------------
-% Define gPPI beta image indices and output filenames
+% Define gPPI-FIR beta image indices and output filenames
 %--------------------------------------------------------------------------
 function [beta_idx,beta_paths,run_paths,mean_paths,mean_names] = ...
     tmfc_gPPI_FIR_get_beta_output_info(tmfc,ROI_set_number,iSub,jROI,PPI_num,cond_in_sess,sess_num,cond_list,SPM)
@@ -1062,7 +1346,7 @@ function tmfc_gPPI_FIR_invalidate_progress(tmfc,ROI_set_number,iSub,nCond)
         old_path = fullfile(folder,filename);
         delete(old_path);
         if exist(old_path,'file')
-            error('tmfc_gPPI_FIR:InvalidateFailed','Cannot invalidate previous gPPI completion file: %s',old_path);
+            error('tmfc_gPPI_FIR:InvalidateFailed','Cannot invalidate previous gPPI-FIR completion file: %s',old_path);
         end
     end
 end
@@ -1075,12 +1359,99 @@ function tmfc_gPPI_FIR_publish_files(final_paths)
         final_path = final_paths{j};
         temp_path = tmfc_gPPI_FIR_tmp_path(final_path);
         if exist(temp_path,'file') ~= 2
-            error('tmfc_gPPI_FIR:MissingTemporaryFile','Completed gPPI output is missing: %s',temp_path);
+            error('tmfc_gPPI_FIR:MissingTemporaryFile','Completed gPPI-FIR output is missing: %s',temp_path);
         end
         [ok,msg] = movefile(temp_path,final_path,'f');
         if ~ok
-            error('tmfc_gPPI_FIR:PublishFailed','Cannot publish gPPI output %s: %s',final_path,msg);
+            error('tmfc_gPPI_FIR:PublishFailed','Cannot publish gPPI-FIR output %s: %s',final_path,msg);
         end
+    end
+end
+
+%--------------------------------------------------------------------------
+% Reuse a compatible pool without deleting a user-owned pool
+%--------------------------------------------------------------------------
+function tmfc_gPPI_FIR_validate_pool(p,nW)
+    if isa(p,'parallel.ThreadPool')
+        error('tmfc_gPPI_FIR:ThreadPool', ...
+            'gPPI-FIR requires process workers. Close the thread pool and use a process pool.');
+    end
+    if p.NumWorkers < nW
+        error('tmfc_gPPI_FIR:PoolSize', ...
+            ['The existing pool has %d workers but %d were requested. ' ...
+             'Close the pool or change tmfc.defaults.nWorkers.'],p.NumWorkers,nW);
+    end
+end
+
+function p = tmfc_gPPI_FIR_ensure_pool(nW)
+    p = gcp('nocreate');
+    if isempty(p)
+        p = parpool('local',nW);
+    end
+    tmfc_gPPI_FIR_validate_pool(p,nW);
+end
+
+%--------------------------------------------------------------------------
+% Available physical RAM (bytes). NaN means that it could not be determined.
+%--------------------------------------------------------------------------
+function availableRAM = tmfc_gPPI_FIR_available_ram()
+    availableRAM = NaN;
+    try
+        if ispc
+            [~,sys] = memory;
+            availableRAM = double(sys.PhysicalMemory.Available);
+        elseif isunix && ~ismac && exist('/proc/meminfo','file') == 2
+            info = fileread('/proc/meminfo');
+            tok = regexp(info,'(?m)^MemAvailable:\s+(\d+)\s+kB','tokens','once');
+            if ~isempty(tok)
+                availableRAM = 1024*str2double(tok{1});
+            end
+        end
+    catch
+        % Memory detection is best-effort and must not prevent valid runs
+        availableRAM = NaN;
+    end
+    if ~isscalar(availableRAM) || ~isfinite(availableRAM) || availableRAM < 0
+        availableRAM = NaN;
+    end
+end
+
+%--------------------------------------------------------------------------
+% Conservative RAM preflight. maxmem is a budget, not a hard allocation cap.
+%--------------------------------------------------------------------------
+function warned = tmfc_gPPI_FIR_check_ram(cacheBytes,budgetBytes,nActive,maxmem,showGUI,warned)
+    availableRAM = tmfc_gPPI_FIR_available_ram();
+    if ~isfinite(availableRAM)
+        if ~warned
+            warning('tmfc_gPPI_FIR:UnknownRAM','Available physical RAM could not be determined. Parallel memory has not been verified.');
+            warned = true;
+        end
+        return;
+    end
+    if cacheBytes > availableRAM
+        error('tmfc_gPPI_FIR:InsufficientRAM', ...
+            ['Estimated retained caches require %.2f GiB; only %.2f GiB physical RAM is available. ' ...
+             'Reduce nWorkers or maxmem. Cache size is estimated from the original GLM mask.'], ...
+            cacheBytes/2^30,availableRAM/2^30);
+    end
+    if budgetBytes > 0.8*availableRAM && ~warned
+        msg = sprintf(['Potentially insufficient RAM for parallel gPPI-FIR.\n\n' ...
+            'Available physical RAM: %.2f GiB\n' ...
+            'Active workers: %d\n' ...
+            'maxmem per worker: %.2f GiB\n' ...
+            'Estimated retained caches: %.2f GiB\n' ...
+            'Estimated computational budget: %.2f GiB\n\n' ...
+            'Consider reducing nWorkers or maxmem.\n' ...
+            'The budget is not a hard limit on memory use.'], ...
+            availableRAM/2^30,nActive,maxmem/2^30,cacheBytes/2^30,budgetBytes/2^30);
+        warning('tmfc_gPPI_FIR:MemoryBudget','%s',msg);
+        if showGUI
+            answer = questdlg(msg,'gPPI-FIR memory warning','Continue','Cancel','Cancel');
+            if ~strcmp(answer,'Continue')
+                error('tmfc_gPPI_FIR:MemoryCancelled','gPPI-FIR cancelled before estimation. Adjust nWorkers or maxmem.');
+            end
+        end
+        warned = true;
     end
 end
 
