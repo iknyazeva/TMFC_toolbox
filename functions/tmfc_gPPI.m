@@ -210,7 +210,7 @@ nCond = length(cond_list);
 
 sub_check = zeros(1,nSub);
 if nargin < 4 && start_sub > 1
-    sub_check(1:start_sub) = 1; % Preserve legacy behavior
+    sub_check(1:start_sub) = 1; 
 end
 
 % Prepare gPPI folders
@@ -240,6 +240,7 @@ spm('defaults','fmri');
 spm_get_defaults('cmdline',true);
 
 % Select the parallelization strategy before opening a pool
+% Attempt to select the optimal mode based on previous empirical tests on different PCs
 useParROI = false;
 useParSub = false;
 nW = 4;
@@ -340,10 +341,37 @@ if tmfc.defaults.parallel == 1
                     useParROI = true;
                 end
             elseif any(cached)
-                useParSub = nSubRun > 1 && L >= 4;
-                useParROI = ~useParSub && nROI > 1;
+                % Relative workload scores for mixed cache
+                weightedCost = cost.*(1+double(~cached));
+                loads = zeros(1,min(nW,nSubRun));
+                for k = 1:nSubRun
+                    [~,j] = min(loads);
+                    loads(j) = loads(j)+weightedCost(k);
+                end
+                Lweighted = sum(weightedCost)/max(loads);
+                F = sum(cost(~cached))/sum(cost);
+                kSub = min(nW,nSubRun);
+                kROI = min(nW,nROI);
+                K = nROI/ceil(nROI/kROI);
+                h = 8.33830511;
+                q = 4.6;
+                a = 2.40221228;
+                b = 0.2284337;
+                c = 1.44251915;
+                Q = nROI*(1+q*F);
+                A = nROI*(a*(1-F)+(1+q)*F);
+                seq = h+Q;
+                scores = [1, ((h+A)/Lweighted+b*Q*(1-1/kSub))/seq, (h+A/K+b*Q*(1-1/kROI)+c*kROI*(1-F))/seq];
+                if nSubRun <= 1, scores(2) = Inf; end
+                if nROI <= 1, scores(3) = Inf; end
+                [bestScore,bestMode] = min(scores);
+                if bestScore > 1/1.15, bestMode = 1; end
+                useParSub = bestMode == 2;
+                useParROI = bestMode == 3;
             else
-                useParSub = nSubRun > 1 && L/nW >= 0.7;
+                % Streaming
+                K = nROI/ceil(nROI/min(nW,nROI));
+                useParSub = nSubRun > 1 && (L/nW >= 0.7 || (nROI > 1 && L >= max(2,K)));
                 useParROI = ~useParSub && nROI > 1;
             end
             if useParSub

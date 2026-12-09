@@ -27,11 +27,18 @@ function sub_check = tmfc_LSS(tmfc,start_sub,end_sub)
 %
 %   tmfc.subjects.path     - Paths to individual SPM.mat files
 %   tmfc.subjects.name     - Subject names within the TMFC project
+%   tmfc.subjects.nScan    - Optional: SPM.nscan (scan counts per run, row vector)
+%   tmfc.subjects.nVox     - Optional: SPM.xVol.S (original GLM mask voxel count)
+%   tmfc.subjects.nSess    - Optional: number of SPM.Sess elements
+%   tmfc.subjects.nTrials  - Optional: cell array, one cell per SPM.Sess;
+%                            each cell holds event counts in SPM.Sess(s).U order
 %   tmfc.project_path      - Path where all results will be saved
 %   tmfc.defaults.parallel - 0 or 1 (sequential or parallel computing)
-%   tmfc.defaults.headless - true or false (disable GUI and waitbars)
-%   tmfc.defaults.maxmem   - Memory limit (bytes) for data caching and GLM estimation
-%   tmfc.defaults.ufp      - F-test threshold for ReML voxel selection
+%   tmfc.defaults.nWorkers - Requested maximum number of active workers (default: 4)
+%   tmfc.defaults.maxmem   - Memory budget in bytes (default: 2^32 = 4 GiB)
+%   tmfc.defaults.headless - True or false (disable GUI and waitbars)
+%   tmfc.defaults.ufp      - F-test p-threshold for ReML voxel selection
+%                            If no voxels pass, relax to 0.05 and then 1.
 %
 %   tmfc.session_mode      - 'strict' or 'repeated'
 %                            'strict'   - use the selected run-specific conditions
@@ -97,10 +104,22 @@ if nargin < 2 || isempty(start_sub)
     start_sub = 1;
 end
 if ~isfield(tmfc,'defaults'), tmfc.defaults = struct(); end
-if ~isfield(tmfc.defaults,'headless'), tmfc.defaults.headless = false; end
-if ~isfield(tmfc.defaults,'parallel'), tmfc.defaults.parallel = 0; end
-if ~isfield(tmfc.defaults,'maxmem'), tmfc.defaults.maxmem = 2^31; end
-if ~isfield(tmfc.defaults,'ufp'), tmfc.defaults.ufp = 1; end
+if ~isfield(tmfc.defaults,'headless') || isempty(tmfc.defaults.headless), tmfc.defaults.headless = false; end
+if ~isfield(tmfc.defaults,'parallel') || isempty(tmfc.defaults.parallel), tmfc.defaults.parallel = 0; end
+if ~isfield(tmfc.defaults,'nWorkers') || isempty(tmfc.defaults.nWorkers)
+    tmfc.defaults.nWorkers = 4;
+end
+if ~isfield(tmfc.defaults,'maxmem') || isempty(tmfc.defaults.maxmem)
+    tmfc.defaults.maxmem = 2^32;
+end
+if ~isfield(tmfc.defaults,'ufp') || isempty(tmfc.defaults.ufp)
+    tmfc.defaults.ufp = 1;
+end
+validateattributes(tmfc.defaults.headless,{'numeric','logical'},{'real','finite','scalar'});
+if tmfc.defaults.headless ~= 0 && tmfc.defaults.headless ~= 1
+    error('tmfc_LSS:Headless','headless must be 0 or 1.');
+end
+showGUI = ~tmfc.defaults.headless && usejava('desktop');
 
 % Check subject names
 nSub = numel(tmfc.subjects);
@@ -116,8 +135,16 @@ if ~any(strcmp(tmfc.session_mode,{'strict','repeated'}))
     error('tmfc_LSS:SessionMode','session_mode must be strict or repeated.');
 end
 
-validateattributes(tmfc.defaults.maxmem,{'numeric'},{'scalar','finite','positive'});
-validateattributes(tmfc.defaults.ufp,{'numeric'},{'scalar','>',0,'<=',1});
+validateattributes(tmfc.defaults.parallel,{'numeric','logical'},{'real','finite','scalar'});
+if tmfc.defaults.parallel ~= 0 && tmfc.defaults.parallel ~= 1
+    error('tmfc_LSS:Parallel','parallel must be 0 or 1.');
+end
+validateattributes(tmfc.defaults.nWorkers,{'numeric'},{'real','finite','scalar','integer','positive'});
+validateattributes(tmfc.defaults.maxmem,{'numeric'},{'real','finite','scalar','positive'});
+validateattributes(tmfc.defaults.ufp,{'numeric'},{'real','finite','scalar','>=',0,'<=',1});
+nW = double(tmfc.defaults.nWorkers);
+maxmem = double(tmfc.defaults.maxmem);
+tmfc.defaults.maxmem = maxmem;
 if nargin < 3 || isempty(end_sub)
     end_sub = nSub;
 end
@@ -130,26 +157,84 @@ sub_check = repmat(struct('session',[]),1,nSub);
 spm('defaults','fmri');
 spm_get_defaults('cmdline',true);
 
-% Initialize parfor
+% Select the parallelization strategy before opening a pool
+% Attempt to select the optimal mode based on previous empirical tests on different PCs
 useParSub = false;
 useParTrial = false;
-hasPCT = (exist('parfor','builtin')==5) && license('test','Distrib_Computing_Toolbox');
-if tmfc.defaults.parallel==1 && hasPCT
+mode = 'SEQ';
+cacheBytes = [];
+allCached = [];
+canParallel = false;
+if tmfc.defaults.parallel == 1 && nW > 1
+    hasPCT = (exist('parfor','builtin')==5) && license('test','Distrib_Computing_Toolbox');
+    if ~hasPCT
+        warning('tmfc_LSS:NoPCT','Parallel Computing Toolbox is unavailable. Switching to sequential computations.');
+    else
+        [cacheBytes,allCached,S,V,R,sub] = tmfc_LSS_cache_requirements(tmfc,start_sub,end_sub,maxmem);
+        if any(~isfinite(cacheBytes))
+            warning('tmfc_LSS:UnknownWorkload','Cannot estimate subject workload from SPM.mat. Switching to sequential computations.');
+        else
+            canParallel = true;
+            mode = tmfc_LSS_select_mode(S,V,R,sub,nSubRun,nW,maxmem);
+            useParSub = strcmp(mode,'PAR_SUB');
+            useParTrial = strcmp(mode,'PAR_TRIAL');
+            clear S V R sub
+        end
+    end
+end
+
+% Check memory only for the selected parallel strategy. Do not open a pool
+% for SEQ. A larger existing process pool can be reused with a parfor limit.
+if useParSub || useParTrial
+    if ~canParallel
+        error('tmfc_LSS:ParallelUnavailable','Cannot use the selected parallel strategy.');
+    end
     p = gcp('nocreate');
     if isempty(p)
-        parpool;
-        p = gcp('nocreate');
+        localPool = true;
+    else
+        tmfc_LSS_validate_pool(p,nW);
+        localPool = isa(p.Cluster,'parallel.cluster.Local');
     end
-    nW = p.NumWorkers;
-
-    % Many subjects - parallelize over subjects
-    % Few subjects - parallelize over trials
-    useParSub = (nSubRun >= nW);
-    useParTrial = ~useParSub;
+    if useParSub
+        mode = 'PAR_SUB';
+        nActive = min(nW,nSubRun);
+        sortedCache = sort(cacheBytes,'descend');
+        estimatedCache = sum(sortedCache(1:nActive));
+        estimatedBudget = nActive*maxmem;
+    else
+        mode = 'PAR_TRIAL';
+        % A copy of the current session cache is retained by the client
+        % and by each active process worker. Use nW as an upper bound.
+        nActive = nW;
+        estimatedCache = (nActive+1)*max(cacheBytes);
+        estimatedBudget = nActive*maxmem+max(cacheBytes);
+    end
+    if localPool
+        warned = tmfc_LSS_check_ram(estimatedCache,estimatedBudget,nActive,maxmem,showGUI,false);
+    else
+        warning('tmfc_LSS:RemoteRAM','RAM preflight is unavailable for the existing non-local pool.');
+    end
+    if isempty(p)
+        p = tmfc_LSS_ensure_pool(nW);
+        try
+            % The newly started worker processes already occupy physical RAM
+            tmfc_LSS_check_ram(estimatedCache,estimatedBudget,nActive,maxmem,showGUI,warned);
+        catch ME
+            % Close only the pool created by this invocation if preflight fails
+            try, delete(p); end
+            rethrow(ME);
+        end
+    end
+end
+if canParallel
+    fprintf('LSS: %s; cached subjects (estimated): %d/%d; requested workers: %d.\n', ...
+        mode,nnz(allCached),nSubRun,nW);
+else
+    fprintf('LSS: %s; requested workers: %d.\n',mode,nW);
 end
 
 % Initialize GUI progress reporting only in interactive mode
-showGUI = ~tmfc.defaults.headless && usejava('desktop');
 D = []; w = [];
 start_time = tic;
 if showGUI
@@ -190,7 +275,7 @@ try
     if ~useParSub
         count_sub = 1;
         for iSub = start_sub:end_sub
-            sub_check(iSub) = tmfc_LSS_one_subject(tmfc,iSub,useParTrial);
+            sub_check(iSub) = tmfc_LSS_one_subject(tmfc,iSub,useParTrial,nW);
 
             % Update GUI progress
             if showGUI
@@ -216,8 +301,8 @@ try
         end
     % ====================== Subjects: parallel ===========================    
     else
-        parfor iSub = start_sub:end_sub
-            sub_check(iSub) = tmfc_LSS_one_subject(tmfc,iSub,false);
+        parfor (iSub = start_sub:end_sub,nW)
+            sub_check(iSub) = tmfc_LSS_one_subject(tmfc,iSub,false,nW);
             if showGUI && ~isempty(D)
                 try, send(D,[]); end
             end
@@ -263,8 +348,10 @@ end
 %--------------------------------------------------------------------------
 % LSS for one subject
 %--------------------------------------------------------------------------
-function out = tmfc_LSS_one_subject(tmfc,iSub,useParTrial)
-    SPM = load(tmfc.subjects(iSub).path).SPM;
+function out = tmfc_LSS_one_subject(tmfc,iSub,useParTrial,nW)
+    tmp = load(tmfc.subjects(iSub).path,'SPM');
+    SPM = tmp.SPM;
+    clear tmp
     conds = tmfc.LSS.conditions;
 
     if strcmp(tmfc.session_mode,'repeated')
@@ -275,6 +362,7 @@ function out = tmfc_LSS_one_subject(tmfc,iSub,useParTrial)
 
     subdir = fullfile(tmfc.project_path,'LSS_regression',tmfc.subjects(iSub).name);
     % Prepare subject output folders
+    cd(tmfc.project_path);
     if exist(subdir,'dir'), rmdir(subdir,'s'); end
     mkdir(fullfile(subdir,'Betas'));
     mkdir(fullfile(subdir,'GLM_batches'));
@@ -319,8 +407,8 @@ function out = tmfc_LSS_one_subject(tmfc,iSub,useParTrial)
         % Loop through trials of interest
         condition = struct([]);
         ok = zeros(1,nTrials);
-        if useParTrial
-            parfor k = 1:nTrials
+        if useParTrial && nTrials > 1
+            parfor (k = 1:nTrials,nW)
                 tmfc_LSS_one_trial(common,trials,others,k,subdir,s, ...
                     SPM.nscan,isConcat,isRWLS,fmriData,tmfc.defaults);
                 ok(k) = 1;
@@ -337,6 +425,8 @@ function out = tmfc_LSS_one_subject(tmfc,iSub,useParTrial)
             condition(c).trials(j) = ok(k);
         end
         out.session(s).condition = condition;
+        % Release the current run cache before allocating the next one.
+        clear fmriData SPM_LSS
     end
 end
 
@@ -626,6 +716,273 @@ function D = tmfc_LSS_prepare_rssB(D,SPM)
         rssB{b} = sum(spm_sp('r',sB,KY).^2,1);
     end    
     D.essBaseline = struct('iX0',iX0,'X0',X0,'rssB',{rssB});
+end
+
+%--------------------------------------------------------------------------
+% Estimate retained cache requirements for the requested subjects
+%--------------------------------------------------------------------------
+function [cacheBytes,allCached,S,V,R,sub] = tmfc_LSS_cache_requirements(tmfc,start_sub,end_sub,maxmem)
+    nSubRun = end_sub-start_sub+1;
+    cacheBytes = NaN(1,nSubRun);
+    allCached = false(1,nSubRun);
+    S = []; V = []; R = []; sub = [];
+    hasMetadata = all(isfield(tmfc.subjects,{'nScan','nVox','nSess','nTrials'}));
+    printed = false;
+    for k = 1:nSubRun
+        iSub = start_sub+k-1;
+        subject = tmfc.subjects(iSub);
+        useMetadata = false;
+        if hasMetadata
+            scans = subject.nScan;
+            nVox = subject.nVox;
+            nSess = subject.nSess;
+            counts = subject.nTrials;
+            useMetadata = tmfc_LSS_valid_metadata(scans,nVox,nSess,counts);
+            if useMetadata
+                [sess,nTrials,ok] = tmfc_LSS_selected_trials(counts,nSess,tmfc.LSS.conditions,tmfc.session_mode);
+                useMetadata = ok;
+            end
+        end
+        if ~useMetadata
+            % Backward compatibility: read SPM.mat only if the stored
+            % metadata are absent or invalid. Do not modify the project.
+            if ~printed
+                fprintf('Estimating subject workload and cache requirements.\n');
+                printed = true;
+            end
+            tmp = load(subject.path,'SPM');
+            SPM0 = tmp.SPM;
+            scans = SPM0.nscan(:)';
+            nSess = numel(SPM0.Sess);
+            nVox = NaN;
+            if isfield(SPM0,'xVol')
+                if isfield(SPM0.xVol,'S') && tmfc_LSS_valid_count(SPM0.xVol.S)
+                    nVox = SPM0.xVol.S;
+                elseif isfield(SPM0.xVol,'XYZ')
+                    nVox = size(SPM0.xVol.XYZ,2);
+                end
+            end
+            counts = cell(1,nSess);
+            for s = 1:nSess
+                counts{s} = arrayfun(@(u) numel(u.ons),SPM0.Sess(s).U);
+            end
+            % SPM.Sess(s).row is the exact set of scans used by LSS.
+            % A standard concatenated GLM has one SPM.Sess and multiple
+            % temporal filter blocks, so its scan count is their sum.
+            runScans = arrayfun(@(s) numel(s.row),SPM0.Sess);
+            clear tmp SPM0
+            if ~tmfc_LSS_valid_metadata(scans,nVox,nSess,counts) || ~all(isfinite(runScans) & runScans > 0)
+                continue;
+            end
+            [sess,nTrials,ok] = tmfc_LSS_selected_trials(counts,nSess,tmfc.LSS.conditions,tmfc.session_mode);
+            if ~ok, continue; end
+        else
+            if numel(scans) == nSess
+                runScans = scans;
+            else
+                runScans = sum(double(scans));
+            end
+        end
+        % Runs with no selected events are skipped by the estimator.
+        nScan = double(runScans(sess));
+        keep = nTrials > 0;
+        nScan = nScan(keep); nTrials = nTrials(keep);
+        if isempty(nScan)
+            cacheBytes(k) = 0; allCached(k) = true;
+            continue;
+        end
+        nVox = double(nVox);
+        % Two double matrices (Y and KY); reserve half of maxmem for cache.
+        % Original GLM mask count is an approximation to the LSS mask.
+        bytes = 16*nScan*nVox;
+        if any(~isfinite(bytes)), continue; end
+        cached = bytes <= maxmem/2;
+        allCached(k) = all(cached);
+        bytes(~cached) = 0;
+        cacheBytes(k) = max(bytes);
+        S = [S;nScan(:)]; 
+        V = [V;repmat(nVox,numel(nScan),1)]; 
+        R = [R;nTrials(:)]; 
+        sub = [sub;repmat(k,numel(nScan),1)];
+    end
+end
+
+function ok = tmfc_LSS_valid_count(x)
+    ok = isnumeric(x) && isreal(x) && isscalar(x) && ...
+        isfinite(x) && x > 0 && x == fix(x);
+end
+
+function ok = tmfc_LSS_valid_metadata(scans,nVox,nSess,counts)
+    ok = isnumeric(scans) && isreal(scans) && isrow(scans) && ...
+        ~isempty(scans) && all(isfinite(scans) & scans > 0 & scans == fix(scans)) && ...
+        tmfc_LSS_valid_count(nVox) && tmfc_LSS_valid_count(nSess) && ...
+        (numel(scans) == nSess || nSess == 1) && ...
+        iscell(counts) && numel(counts) == nSess;
+    if ~ok, return; end
+    for s = 1:nSess
+        x = counts{s};
+        if ~isnumeric(x) || ~isreal(x) || (~isempty(x) && ~isvector(x)) || ...
+                any(~isfinite(x(:)) | x(:) < 0 | x(:) ~= fix(x(:)))
+            ok = false; return;
+        end
+    end
+end
+
+function [sess,R,ok] = tmfc_LSS_selected_trials(counts,nSess,conds,session_mode)
+    % Match tmfc_LSS_events: condition indices, not condition names.
+    sess = []; R = []; ok = false;
+    if strcmp(session_mode,'strict')
+        sess = unique([conds.sess]);
+        if any(~isfinite(sess) | sess < 1 | sess > nSess | sess ~= fix(sess)), return; end
+    else
+        sess = 1:nSess;
+    end
+    R = zeros(size(sess));
+    for k = 1:numel(sess)
+        s = sess(k);
+        ix = [conds.number];
+        if strcmp(session_mode,'strict'), ix = ix([conds.sess] == s); end
+        if any(~isfinite(ix) | ix < 1 | ix > numel(counts{s}) | ix ~= fix(ix)), return; end
+        R(k) = sum(double(counts{s}(ix)));
+    end
+    ok = true;
+end
+
+%--------------------------------------------------------------------------
+% Automatic mode selection (empirical rule)
+%--------------------------------------------------------------------------
+function [mode,E,Emax,L,Rmean,allCached] = tmfc_LSS_select_mode(S,V,R,sub,nSub,nW,maxmem)
+    mode = 'SEQ'; E = NaN; Emax = NaN; L = NaN; Rmean = NaN; allCached = true;
+    if isempty(R) || nW <= 1, return; end
+    S = double(S(:)); V = double(V(:)); R = double(R(:)); sub = double(sub(:));
+    P = S.*V;
+    C = R.*S.*P;
+    allCached = all(32*P <= maxmem);
+    % For mixed cache regimes, use the streaming rule for the whole project.
+    if allCached
+        loadRun = C;
+    else
+        loadRun = (R+1).*P;
+    end
+    loads = accumarray(sub,loadRun,[nSub 1]);
+    buckets = zeros(min(nW,nSub),1);
+    % Greedy scheduling of subjects, largest estimated load first.
+    for x = sort(loads,'descend')'
+        [~,k] = min(buckets);
+        buckets(k) = buckets(k)+x;
+    end
+    E = sum(C)/sum(P);
+    Emax = max(S.*R);
+    L = sum(loads)/max(buckets);
+    Rmean = sum(R.*P)/sum(P);
+    if any(~isfinite([E Emax L Rmean])), return; end
+    mode = tmfc_LSS_mode_rule(allCached,nSub,nW,E,Emax,L,Rmean,any(R>1));
+end
+
+function mode = tmfc_LSS_mode_rule(cached,nSub,nW,E,Emax,L,Rmean,hasMultipleTrials)
+    % Empirical thresholds
+    mode = 'SEQ';
+    if nW <= 1, return; end
+    if cached
+        if nW >= 3 && E >= 6000 && hasMultipleTrials
+            mode = 'PAR_TRIAL';
+        end
+        if nSub > 1 && (L >= 0.7*nW || (L >= 1.3 && Emax <= 12000))
+            mode = 'PAR_SUB';
+        end
+    else
+        if hasMultipleTrials, mode = 'PAR_TRIAL'; end
+        if nSub > 1 && ((L >= 0.7*nW && Rmean <= 12) || (nW > 8 && L >= 0.65*nW && Rmean <= max(12,nW)))
+            mode = 'PAR_SUB';
+        end
+    end
+end
+
+%--------------------------------------------------------------------------
+% Reuse a compatible pool without deleting a user-owned pool
+%--------------------------------------------------------------------------
+function tmfc_LSS_validate_pool(p,nW)
+    if isa(p,'parallel.ThreadPool')
+        error('tmfc_LSS:ThreadPool', ...
+            'LSS requires process workers. Close the thread pool and use a process pool.');
+    end
+    if p.NumWorkers < nW
+        error('tmfc_LSS:PoolSize', ...
+            ['The existing pool has %d workers but %d were requested. ' ...
+             'Close the pool or change tmfc.defaults.nWorkers.'],p.NumWorkers,nW);
+    end
+end
+
+function p = tmfc_LSS_ensure_pool(nW)
+    p = gcp('nocreate');
+    if isempty(p)
+        p = parpool('local',nW);
+    end
+    tmfc_LSS_validate_pool(p,nW);
+end
+
+%--------------------------------------------------------------------------
+% Available physical RAM (bytes). NaN means that it could not be determined.
+%--------------------------------------------------------------------------
+function availableRAM = tmfc_LSS_available_ram()
+    availableRAM = NaN;
+    try
+        if ispc
+            [~,sys] = memory;
+            availableRAM = double(sys.PhysicalMemory.Available);
+        elseif isunix && ~ismac && exist('/proc/meminfo','file') == 2
+            info = fileread('/proc/meminfo');
+            tok = regexp(info,'(?m)^MemAvailable:\s+(\d+)\s+kB','tokens','once');
+            if ~isempty(tok)
+                availableRAM = 1024*str2double(tok{1});
+            end
+        end
+    catch
+        % Memory detection is best-effort and must not prevent valid runs
+        availableRAM = NaN;
+    end
+    if ~isscalar(availableRAM) || ~isfinite(availableRAM) || availableRAM < 0
+        availableRAM = NaN;
+    end
+end
+
+%--------------------------------------------------------------------------
+% Conservative RAM preflight. maxmem is a budget, not a hard allocation cap.
+%--------------------------------------------------------------------------
+function warned = tmfc_LSS_check_ram(cacheBytes,budgetBytes,nActive,maxmem,showGUI,warned)
+    availableRAM = tmfc_LSS_available_ram();
+    if ~isfinite(availableRAM)
+        if ~warned
+            warning('tmfc_LSS:UnknownRAM','Available physical RAM could not be determined. Parallel memory has not been verified.');
+            warned = true;
+        end
+        return;
+    end
+    if cacheBytes > availableRAM
+        error('tmfc_LSS:InsufficientRAM', ...
+            ['Estimated retained caches require %.2f GiB; only %.2f GiB physical RAM is available. ' ...
+             'Reduce nWorkers or maxmem. Cache size is estimated from the original GLM mask.'], ...
+            cacheBytes/2^30,availableRAM/2^30);
+    end
+    if budgetBytes > 0.8*availableRAM && ~warned
+        msg = sprintf(['Potentially insufficient RAM for parallel LSS.\n\n' ...
+            'Available physical RAM: %.2f GiB\n' ...
+            'Active workers: %d\n' ...
+            'maxmem per worker: %.2f GiB\n' ...
+            'Estimated retained caches: %.2f GiB\n' ...
+            'Estimated computational budget: %.2f GiB\n\n' ...
+            'Consider reducing nWorkers or maxmem.\n' ...
+            'The budget is not a hard limit on memory use.'], ...
+            availableRAM/2^30,nActive,maxmem/2^30,cacheBytes/2^30,budgetBytes/2^30);
+        warning('tmfc_LSS:MemoryBudget','%s',msg);
+        if showGUI
+            answer = questdlg(msg,'LSS memory warning','Continue','Cancel','Cancel');
+            if ~strcmp(answer,'Continue')
+                error('tmfc_LSS:MemoryCancelled','LSS cancelled before estimation. Adjust nWorkers or maxmem.');
+            end
+        end
+        warned = true;
+    end
 end
 
 %--------------------------------------------------------------------------

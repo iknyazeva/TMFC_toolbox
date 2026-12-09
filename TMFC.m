@@ -6,17 +6,16 @@ function TMFC
 %
 % The tmfc structure has the following fields:
 %    
-%   tmfc.defaults.parallel  - 0 or 1 (sequential or parallel computing)
-%   tmfc.defaults.maxmem    - e.g. 2^32 = 4GB (how much RAM can be used at
-%                             the same time during GLM estimation)
-%   tmfc.defaults.resmem    - true or false (store temporary files during
-%                             GLM estimation in RAM or on disk)
+%   tmfc.defaults.parallel  - 0 or 1 (sequential or allow parallel computing)
+%   tmfc.defaults.nWorkers  - Requested maximum number of active workers (default: 4)
+%   tmfc.defaults.maxmem    - Memory budget in bytes (default: 2^32 = 4 GiB)
+%
 %   tmfc.defaults.analysis  - 1 (Seed-to-voxel and ROI-to-ROI analyses)
 %                           - 2 (ROI-to-ROI analysis only)
 %                           - 3 (Seed-to-voxel analysis only)
 %
 %   tmfc.defaults.headless  - true or false (disable GUI and waitbars)
-%   tmfc.defaults.ufp       - F-test p-value threshold for non-sphericity estimation
+%   tmfc.defaults.ufp       - F-test p-value threshold for non-sphericity estimation (default: 0.001)
 %
 %   tmfc.session_mode       - 'strict' or 'repeated'
 %                             'strict'   - same number of runs with
@@ -36,6 +35,11 @@ function TMFC
 %   tmfc.subjects.path      - Paths to individual subject SPM.mat files
 %   tmfc.subjects.name      - Subject names within the TMFC project
 %                             (original subject names are used by default)
+%   tmfc.subjects.nScan     - Number of scans per SPM.nscan entry (row vector)
+%   tmfc.subjects.nVox      - Number of voxels in the first-level GLM mask
+%   tmfc.subjects.nSess     - Number of SPM sessions
+%   tmfc.subjects.nTrials   - Cell array with trial counts for all conditions
+%                             in each SPM session (in SPM.Sess.U order)
 %
 %   tmfc.subjects.FIR             - 1 or 0 (completed or not)
 %   tmfc.subjects.LSS             - 1 or 0 (completed or not)
@@ -127,10 +131,14 @@ if isempty(findobj('Tag', 'TMFC_GUI'))
     
 	% Set up TMFC structure
     tmfc.defaults.parallel = 0;      
+    tmfc.defaults.nWorkers = 4;
     tmfc.defaults.maxmem = 2^32;
-    tmfc.defaults.resmem = true;
     tmfc.defaults.analysis = 1;
-    tmfc.defaults.ufp = 1;
+    try
+        tmfc.defaults.ufp = spm_get_defaults('stats.fmri.ufp');
+    catch
+        tmfc.defaults.ufp = 0.001;
+    end
     tmfc.defaults.headless = false;
     
     % Main TMFC GUI
@@ -231,7 +239,7 @@ function select_subjects_GUI(~,~,~)
                 end
 
                 % Validate candidates against the existing TMFC project
-                [SPM_paths_new, subject_paths_new, add_type] = tmfc_validate_new_subjects(tmfc,SPM_paths_new,subject_paths_new);
+                [SPM_paths_new, subject_paths_new, add_type, metadata_new] = tmfc_validate_new_subjects(tmfc,SPM_paths_new,subject_paths_new);
 
                 if isempty(SPM_paths_new)
                     freeze_GUI(0);
@@ -264,7 +272,7 @@ function select_subjects_GUI(~,~,~)
                 nSub_old = length(tmfc.subjects);
 
                 % Append new subjects
-                tmfc_new = tmfc_append_subjects(tmfc_new,SPM_paths_new,subject_paths_new,add_type);
+                tmfc_new = tmfc_append_subjects(tmfc_new,SPM_paths_new,subject_paths_new,add_type,metadata_new);
 
                 if isfield(tmfc_new,'ROI_set')
                     for iSet = 1:length(tmfc_new.ROI_set)
@@ -471,7 +479,7 @@ function select_subjects_GUI(~,~,~)
     end
 
     % Initial subject selection
-    [SPM_paths, subject_paths, ~, session_mode] = tmfc_select_subjects_GUI(1);
+    [SPM_paths, subject_paths, ~, session_mode, metadata] = tmfc_select_subjects_GUI(1);
     
     % If subjects are not selected - unfreeze
     if isempty(SPM_paths)
@@ -506,9 +514,13 @@ function select_subjects_GUI(~,~,~)
             end
         end
 
-        % Add subject paths to TMFC structure
+        % Add subject paths and metadata to TMFC structure
         for iSub = 1:size(SPM_paths,1)
             tmfc.subjects(iSub).path = SPM_paths{iSub};
+            tmfc.subjects(iSub).nScan = metadata(iSub).nScan;
+            tmfc.subjects(iSub).nVox = metadata(iSub).nVox;
+            tmfc.subjects(iSub).nSess = metadata(iSub).nSess;
+            tmfc.subjects(iSub).nTrials = metadata(iSub).nTrials;
             if strcmp(sub_names,'original')
                 tmfc.subjects(iSub).name = subject_names{iSub};
             else
@@ -773,7 +785,16 @@ function VOI_GUI(~,~,~)
         gPPI_conditions = tmfc_conditions_GUI(tmfc.subjects(1).path,2,tmfc.session_mode);   
         if isstruct(gPPI_conditions)
             if restart_VOI == 1 || continue_VOI == 0
-                tmfc = reset_gPPI(tmfc);
+                try
+                    cd(tmfc.project_path);
+                    tmfc = reset_gPPI(tmfc);
+                catch ME
+                    freeze_GUI(0);
+                    fprintf(2, '\n%s\n', repmat('=',1,30));
+                    fprintf(2, '       VOI reset failed\n');
+                    fprintf(2, '%s\n\n', repmat('=',1,30));
+                    rethrow(ME);
+                end
             end
             tmfc.ROI_set(tmfc.ROI_set_number).gPPI.conditions = gPPI_conditions;
             save(fullfile(tmfc.project_path,'tmfc_autosave.mat'),'tmfc');
@@ -1673,95 +1694,98 @@ function LSS_GLM_GUI(~,~,~)
     cd(tmfc.project_path);
     freeze_GUI(1);
 
-    try
-        cond_list = tmfc.LSS.conditions;
-        nCond = length(cond_list);   
-    end
-
     nSub = length(tmfc.subjects);
 
-    % Update TMFC structure 
-    LSS_done = ones(1,nSub);
+    % Check whether LSS conditions have already been selected
+    has_LSS_conditions = isfield(tmfc,'LSS') && isstruct(tmfc.LSS) && ...
+        ~isempty(tmfc.LSS) && isfield(tmfc.LSS,'conditions') && ~isempty(tmfc.LSS.conditions);
 
-    try
-        w = waitbar(0,'Please wait...','Name','Updating LSS progress');
-        for iSub = 1:nSub             
-            SPM = load(tmfc.subjects(iSub).path).SPM;
-            
-            if strcmp(tmfc.session_mode,'repeated')
-                sess_num = 1:length(SPM.Sess);
-            else
-                sess_num = unique([cond_list.sess]);
-            end
+    % Update TMFC structure
+    LSS_done = zeros(1,nSub);
+    if has_LSS_conditions
+        cond_list = tmfc.LSS.conditions;
+        nCond = length(cond_list);
+        LSS_done = ones(1,nSub);
+        try
+            w = waitbar(0,'Please wait...','Name','Updating LSS progress');
+            for iSub = 1:nSub
+                SPM = load(tmfc.subjects(iSub).path).SPM;
 
-            nSess = length(sess_num);
+                if strcmp(tmfc.session_mode,'repeated')
+                    sess_num = 1:length(SPM.Sess);
+                else
+                    sess_num = unique([cond_list.sess]);
+                end
 
-            for jSess = 1:nSess 
-                % Trials of interest
-                nTrial = 0;
-                trial.cond = [];
-                trial.number = [];
-                for kCond = 1:nCond
-                    if strcmp(tmfc.session_mode,'repeated') || cond_list(kCond).sess == sess_num(jSess)
-                        nTrial = nTrial + length(SPM.Sess(sess_num(jSess)).U(cond_list(kCond).number).ons);
-                        trial.cond = [trial.cond; repmat(cond_list(kCond).number,length(SPM.Sess(sess_num(jSess)).U(cond_list(kCond).number).ons),1)];
-                        trial.number = [trial.number; (1:length(SPM.Sess(sess_num(jSess)).U(cond_list(kCond).number).ons))'];
+                % Rebuild progress from disk
+                tmfc.subjects(iSub).LSS = struct('session',struct([]));
+                subdir = fullfile(tmfc.project_path,'LSS_regression',tmfc.subjects(iSub).name);
+
+                for jSess = 1:length(sess_num)
+                    % Trials of interest
+                    condition = struct('trials',{});
+                    for kCond = 1:nCond
+                        if strcmp(tmfc.session_mode,'repeated') || cond_list(kCond).sess == sess_num(jSess)
+                            iCond = cond_list(kCond).number;
+                            nTrial = numel(SPM.Sess(sess_num(jSess)).U(iCond).ons);
+                            if nTrial == 0
+                                continue;
+                            end
+                            condition(iCond).trials = zeros(1,nTrial);
+                            for kTrial = 1:nTrial
+                                file_name = ['[Run_' num2str(sess_num(jSess)) ']_[Cond_' num2str(iCond) ']_[' ...
+                                    regexprep(char(SPM.Sess(sess_num(jSess)).U(iCond).name(1)),' ','_') ...
+                                    ']_[Trial_' num2str(kTrial) ']'];
+                                file_name_old = strrep(file_name,'[Run_','[Sess_');
+
+                                % Require both the GLM batch and the beta image
+                                if (exist(fullfile(subdir,'GLM_batches',['GLM_' file_name '.mat']),'file') == 2 && ...
+                                    exist(fullfile(subdir,'Betas',['Beta_' file_name '.nii']),'file') == 2) || ...
+                                   (exist(fullfile(subdir,'GLM_batches',['GLM_' file_name_old '.mat']),'file') == 2 && ...
+                                    exist(fullfile(subdir,'Betas',['Beta_' file_name_old '.nii']),'file') == 2)
+                                    condition(iCond).trials(kTrial) = 1;
+                                else
+                                    LSS_done(iSub) = 0;
+                                end
+                            end
+                        end
+                    end
+                    % Sessions without selected trials require no LSS GLMs
+                    if ~isempty(condition)
+                        tmfc.subjects(iSub).LSS.session(sess_num(jSess)).condition = condition;
                     end
                 end
-                % Check individual trial GLMs
-                for kTrial = 1:nTrial
-                    file_new = fullfile(tmfc.project_path,'LSS_regression',tmfc.subjects(iSub).name,'GLM_batches', ...
-                        ['GLM_[Run_' num2str(sess_num(jSess)) ']_[Cond_' num2str(trial.cond(kTrial)) ']_[' ...
-                        regexprep(char(SPM.Sess(sess_num(jSess)).U(trial.cond(kTrial)).name(1)),' ','_') ']_[Trial_' ...
-                        num2str(trial.number(kTrial)) '].mat']);
-
-                    file_old = fullfile(tmfc.project_path,'LSS_regression',tmfc.subjects(iSub).name,'GLM_batches', ...
-                        ['GLM_[Sess_' num2str(sess_num(jSess)) ']_[Cond_' num2str(trial.cond(kTrial)) ']_[' ...
-                        regexprep(char(SPM.Sess(sess_num(jSess)).U(trial.cond(kTrial)).name(1)),' ','_') ']_[Trial_' ...
-                        num2str(trial.number(kTrial)) '].mat']);
-
-                    if exist(file_new,'file') || exist(file_old,'file')
-                       condition(trial.cond(kTrial)).trials(trial.number(kTrial)) = 1;
-                    else           
-                       condition(trial.cond(kTrial)).trials(trial.number(kTrial)) = 0;
-                       LSS_done(iSub) = 0;
-                    end
+                try
+                    waitbar(iSub/nSub,w,['Subject No ' num2str(iSub,'%.f')]);
                 end
-                tmfc.subjects(iSub).LSS.session(sess_num(jSess)).condition = condition;
-                clear condition
+                clear SPM condition
             end
-            try
-                waitbar(iSub/nSub,w,['Subject No ' num2str(iSub,'%.f')]);
-            end
-            clear SPM trial nTrial
+        catch ME
+            try, delete(w); catch, end
+            freeze_GUI(0);
+            rethrow(ME);
         end
+        try, delete(w); catch, end
     end
-    try, delete(w); catch, end
 
     % Update main TMFC GUI
-    if exist('cond_list','var')
-        track_LSS = find(LSS_done == 0,1,'first');
-
-        if isempty(track_LSS)
-            track_LSS = 0;
-        end
-    else
-        track_LSS = 1;
+    track_LSS = find(LSS_done == 0,1,'first');
+    if isempty(track_LSS)
+        track_LSS = 0;
     end
-    
-    if track_LSS == 0
-        set(main_GUI.TMFC_GUI_S6,'String', strcat(num2str(nSub), '/', num2str(nSub), ' done'),'ForegroundColor',[0.219, 0.341, 0.137]);       
-    elseif track_LSS == 1
-        set(main_GUI.TMFC_GUI_S6,'String', 'Not done', 'ForegroundColor', [0.773, 0.353, 0.067]);       
+
+    nDone = sum(LSS_done);
+    if nDone == 0
+        set(main_GUI.TMFC_GUI_S6,'String','Not done','ForegroundColor',[0.773, 0.353, 0.067]);
     else
-        set(main_GUI.TMFC_GUI_S6,'String', strcat(num2str(track_LSS-1), '/', num2str(nSub), ' done'),'ForegroundColor',[0.219, 0.341, 0.137]);       
+        set(main_GUI.TMFC_GUI_S6,'String',sprintf('%d/%d done',nDone,nSub),'ForegroundColor',[0.219, 0.341, 0.137]);
     end
 
     restart_LSS = -1;
     continue_LSS = -1;
 
-    % LSS was not calculated
-    if track_LSS == 1    
+    % LSS conditions have not been selected
+    if ~has_LSS_conditions
 
         start_sub = 1;
         define_LSS_conditions = 1;
@@ -1781,7 +1805,7 @@ function LSS_GLM_GUI(~,~,~)
             return;
         end
 
-    % LSS was calculated for some subjects  
+    % LSS conditions are defined, but computations are incomplete
     else
 
         % Ask user to continue or restart LSS computation
@@ -1807,7 +1831,16 @@ function LSS_GLM_GUI(~,~,~)
         LSS_conditions = tmfc_conditions_GUI(tmfc.subjects(1).path,3,tmfc.session_mode);   
         if isstruct(LSS_conditions)
             if restart_LSS == 1 || continue_LSS == 0
-                tmfc = reset_LSS(tmfc);
+                try
+                    cd(tmfc.project_path);
+                    tmfc = reset_LSS(tmfc);
+                catch ME
+                    freeze_GUI(0);
+                    fprintf(2, '\n%s\n', repmat('=',1,30));
+                    fprintf(2, '       LSS reset failed\n');
+                    fprintf(2, '%s\n\n', repmat('=',1,30));
+                    rethrow(ME);
+                end
             end
             tmfc.LSS.conditions = LSS_conditions;
             save(fullfile(tmfc.project_path,'tmfc_autosave.mat'),'tmfc');
@@ -1822,10 +1855,12 @@ function LSS_GLM_GUI(~,~,~)
     % Compute LSS
     disp('Initiating LSS computation...');
     try
-        sub_check = tmfc_LSS(tmfc,start_sub);      
+        sub_check = tmfc_LSS(tmfc,start_sub);
         for iSub = start_sub:nSub
             tmfc.subjects(iSub).LSS = sub_check(iSub);
         end
+        set(main_GUI.TMFC_GUI_S6,'String',sprintf('%d/%d done',nSub,nSub), ...
+            'ForegroundColor',[0.219, 0.341, 0.137]);
         save(fullfile(tmfc.project_path,'tmfc_autosave.mat'),'tmfc');
         disp('LSS computation completed.');
     catch ME
@@ -1881,6 +1916,10 @@ function BSC_GUI(~,~,~)
         for jSess = 1:length(sess_num)
             for kCond = 1:nCond
                 if strcmp(tmfc.session_mode,'repeated') || cond_list(kCond).sess == sess_num(jSess)
+                    if isempty(SPM.Sess(sess_num(jSess)).U(cond_list(kCond).number).ons)
+                        error('BSC requires trials for each selected condition (Subject %d, Run %d, Condition %d).', ...
+                            iSub,sess_num(jSess),cond_list(kCond).number);
+                    end
                     LSS_progress = tmfc.subjects(iSub).LSS.session(sess_num(jSess)).condition(cond_list(kCond).number).trials;
                     if any(LSS_progress == 0)
                         error('Compute LSS GLMs for all selected subjects.');
@@ -2198,7 +2237,7 @@ function FIR_GUI(~,~,~)
     elseif track_FIR == 1
         set(main_GUI.TMFC_GUI_S8,'String', 'Not done', 'ForegroundColor', [0.773, 0.353, 0.067]);       
     else
-        set(main_GUI.TMFC_GUI_S8,'String', strcat(num2str(track_FIR-1), '/', num2str(nSub), ' done'),'ForegroundColor',[0.219, 0.341, 0.137]);       
+        set(main_GUI.TMFC_GUI_S8,'String', strcat(sum([tmfc.subjects.FIR]), '/', num2str(nSub), ' done'),'ForegroundColor',[0.219, 0.341, 0.137]);       
     end
     
     restart_FIR = -1;
@@ -2255,7 +2294,16 @@ function FIR_GUI(~,~,~)
             return;
         else           
             if restart_FIR == 1 || continue_FIR == 0
-                tmfc = reset_FIR(tmfc);
+                try
+                    cd(tmfc.project_path);
+                    tmfc = reset_FIR(tmfc);
+                catch ME
+                    freeze_GUI(0);
+                    fprintf(2, '\n%s\n', repmat('=',1,30));
+                    fprintf(2, '       FIR reset failed\n');
+                    fprintf(2, '%s\n\n', repmat('=',1,30));
+                    rethrow(ME);
+                end
                 set(main_GUI.TMFC_GUI_S10, 'String', 'Not done', 'ForegroundColor', [0.773, 0.353, 0.067]);
             end
             tmfc.FIR.window = window;
@@ -2948,31 +2996,31 @@ function load_project_GUI(~,~,~)
     % Work on a temporary copy until project validation is completed
     tmfc_new = loaded_data.tmfc;
                             
-    if ~isfield(tmfc_new,'defaults')
-        tmfc_new.defaults.parallel = 0;
-        tmfc_new.defaults.maxmem = 2^32;
-        tmfc_new.defaults.resmem = true;
-        tmfc_new.defaults.analysis = 1;
+    if ~isfield(tmfc_new,'defaults') || isempty(tmfc_new.defaults)
+        tmfc_new.defaults = struct();
     end
     
-    if ~isfield(tmfc_new.defaults,'parallel')
+    if ~isfield(tmfc_new.defaults,'parallel') || isempty(tmfc_new.defaults.parallel)
         tmfc_new.defaults.parallel = 0;
     end
-    if ~isfield(tmfc_new.defaults,'maxmem')
+    if ~isfield(tmfc_new.defaults,'nWorkers') || isempty(tmfc_new.defaults.nWorkers)
+        tmfc_new.defaults.nWorkers = 4;
+    end
+    if ~isfield(tmfc_new.defaults,'maxmem') || isempty(tmfc_new.defaults.maxmem)
         tmfc_new.defaults.maxmem = 2^32;
     end
-    if ~isfield(tmfc_new.defaults,'resmem')
-        tmfc_new.defaults.resmem = true;
+    if isfield(tmfc_new.defaults,'resmem')
+        tmfc_new.defaults = rmfield(tmfc_new.defaults,'resmem');
     end
-    if ~isfield(tmfc_new.defaults,'analysis')
+    if ~isfield(tmfc_new.defaults,'analysis') || isempty(tmfc_new.defaults.analysis)
         tmfc_new.defaults.analysis = 1;
     end
 
-    if ~isfield(tmfc_new.defaults,'ufp')
+    if ~isfield(tmfc_new.defaults,'ufp') || isempty(tmfc_new.defaults.ufp)
         tmfc_new.defaults.ufp = 1;
     end
 
-    if ~isfield(tmfc_new.defaults,'headless')
+    if ~isfield(tmfc_new.defaults,'headless') || isempty(tmfc_new.defaults.headless)
         tmfc_new.defaults.headless = false;
     end
 
@@ -3066,6 +3114,56 @@ function load_project_GUI(~,~,~)
 
     try
         cd(tmfc_new.project_path);
+
+        %------------------------------------------------------------------
+        % Backward compatibility: subject metadata
+        if ~isfield(tmfc_new.subjects,'nScan')
+            [tmfc_new.subjects.nScan] = deal([]);
+        end
+        if ~isfield(tmfc_new.subjects,'nVox')
+            [tmfc_new.subjects.nVox] = deal([]);
+        end
+        if ~isfield(tmfc_new.subjects,'nSess')
+            [tmfc_new.subjects.nSess] = deal([]);
+        end
+        if ~isfield(tmfc_new.subjects,'nTrials')
+            [tmfc_new.subjects.nTrials] = deal([]);
+        end
+
+        for iSub = 1:nSub
+            if isempty(tmfc_new.subjects(iSub).nScan) || ...
+                    isempty(tmfc_new.subjects(iSub).nVox) || ...
+                    isempty(tmfc_new.subjects(iSub).nSess) || ...
+                    isempty(tmfc_new.subjects(iSub).nTrials)
+                meta = struct('nScan',[],'nVox',[],'nSess',[],'nTrials',[]);
+                try
+                    SPM = load(tmfc_new.subjects(iSub).path,'SPM').SPM;
+                    meta.nScan = SPM.nscan(:)';
+                    meta.nSess = numel(SPM.Sess);
+                    if isfield(SPM,'xVol')
+                        if isfield(SPM.xVol,'S') && isnumeric(SPM.xVol.S) && isreal(SPM.xVol.S) && ...
+                                isscalar(SPM.xVol.S) && isfinite(SPM.xVol.S) && ...
+                                SPM.xVol.S > 0 && SPM.xVol.S == fix(SPM.xVol.S)
+                            meta.nVox = SPM.xVol.S;
+                        elseif isfield(SPM.xVol,'XYZ')
+                            meta.nVox = size(SPM.xVol.XYZ,2);
+                        end
+                    end
+                    counts = cell(1,meta.nSess);
+                    for iSess = 1:meta.nSess
+                        counts{iSess} = arrayfun(@(u) numel(u.ons),SPM.Sess(iSess).U);
+                    end
+                    meta.nTrials = counts;
+                    tmfc_new.subjects(iSub).nScan = meta.nScan;
+                    tmfc_new.subjects(iSub).nVox = meta.nVox;
+                    tmfc_new.subjects(iSub).nSess = meta.nSess;
+                    tmfc_new.subjects(iSub).nTrials = meta.nTrials;
+                catch
+                    % Missing metadata do not invalidate the project.
+                end
+                clear SPM meta counts
+            end
+        end
 
         %------------------------------------------------------------------
         % Resume interrupted ROI extension
@@ -3200,80 +3298,66 @@ function tools_GUI(~,~,~)
 end
 
 %% ============================[ Settings ]================================
-set_computing = {'Sequential computing', 'Parallel computing'};
-set_storage = {'Store temporary files for GLM estimation in RAM', 'Store temporary files for GLM estimation on disk'};
-set_analysis = {'Seed-to-voxel and ROI-to-ROI','ROI-to-ROI only','Seed-to-voxel only'};
-
 function settings_GUI(~,~,~)
+
+    set_computing = {'Sequential computing','Parallel computing'};
+    set_analysis = {'Seed-to-voxel and ROI-to-ROI','ROI-to-ROI only','Seed-to-voxel only'};
 
     tmfc_set = figure('Name', 'TMFC toolbox','MenuBar', 'none', 'ToolBar', 'none','NumberTitle', 'off', 'Units', 'normalized', 'Position', [0.380 0.0875 0.250 0.850], 'color', 'w', 'Tag', 'TMFC_GUI_Settings','resize', 'off','WindowStyle','modal');
 
-
-    set_str_1 = {'The number of workers in a parallel pool can be changed in MATLAB settings. NOTE: Parallel computations might be slower than sequential ones on low-end PCs.'};
-    set_str_2 = {'This option temporarily changes the resmem variable in spm_defaults, which governs whether temporary files created during GLM estimation are stored on disk or kept in memory. If you have enough available RAM, not writing files to disk will speed estimation.'};
-    set_str_3 = {'“Max RAM” temporarily changes the maxmem variable in spm_defaults, which indicates how much memory can be used simultaneously during GLM estimation. If your computer has a large amount of RAM, you can increase this setting:'};
-    set_str_4 = {'* 2^31 = 2GB','* 2^32 = 4GB', '* 2^33 = 8GB','* 2^34 = 16GB','* 2^35 = 32GB'};
+    set_str_1 = {'In parallel mode, the computation strategy may be selected automatically based on workload.'};
+    set_str_2 = {'Requested maximum number of workers for parallel computations.'};
+    set_str_3 = {'Memory budget for GLM estimation (per worker in parallel mode). This is not a hard limit on RAM usage.'};
+    set_str_4 = {'* 2^31 = 2 GiB','* 2^32 = 4 GiB','* 2^33 = 8 GiB','* 2^34 = 16 GiB','* 2^35 = 32 GiB'};
     set_str_5 = {'Perform seed-to-voxel or ROI-to-ROI analysis, or both. Applies to gPPI and BSC methods.','', ...
              'Seed-to-voxel gPPI is computationally expensive and can take a long time because it estimates gPPI model parameters for each voxel.','', ...
              'Seed-to-voxel BSC computes relatively quickly (about as fast as ROI-to-ROI analysis) since voxel-wise correlations are not computationally expensive.'};
 
-    % Drop down menus
-    % MP = Main  panel
-    tmfc_set_MP1 = uipanel(tmfc_set,'Units', 'normalized','Position',[0.03 0.865 0.94 0.125],'HighlightColor',[0.78 0.78 0.78],'BackgroundColor','w','BorderType', 'line');
-    tmfc_set_MP2 = uipanel(tmfc_set,'Units', 'normalized','Position',[0.03 0.685 0.94 0.17],'HighlightColor',[0.78 0.78 0.78],'BackgroundColor','w','BorderType', 'line');
-    tmfc_set_MP3 = uipanel(tmfc_set,'Units', 'normalized','Position',[0.03 0.375 0.94 0.30],'HighlightColor',[0.78 0.78 0.78],'BackgroundColor','w','BorderType', 'line');
-    tmfc_set_MP4 = uipanel(tmfc_set,'Units', 'normalized','Position',[0.03 0.10 0.94 0.265],'HighlightColor',[0.78 0.78 0.78],'BackgroundColor','w','BorderType', 'line');
-    
-    tmfc_set_P1 = uicontrol(tmfc_set,'Style','popupmenu', 'String', set_computing ,'Units', 'normalized', 'Position',[0.048 0.908 0.90 0.07],'fontunits','normalized', 'fontSize', 0.265);
-    tmfc_set_P2 = uicontrol(tmfc_set,'Style','popupmenu', 'String', set_storage ,'Units', 'normalized', 'Position',[0.048 0.775 0.90 0.07],'fontunits','normalized', 'fontSize', 0.265);
-    tmfc_set_P3 = uicontrol(tmfc_set,'Style','popupmenu', 'String', set_analysis ,'Units', 'normalized', 'Position',[0.048 0.282 0.90 0.07],'fontunits','normalized', 'fontSize', 0.265);
-    
-    tmfc_set_ok = uicontrol(tmfc_set,'Style', 'pushbutton', 'String', 'OK', 'Units', 'normalized', 'Position', [0.3 0.03 0.40 0.05],'FontUnits','normalized','FontSize',0.33,'callback', @sync_set);
-    tmfc_set_E1 = uicontrol(tmfc_set,'Style','edit','String', tmfc.defaults.maxmem,'Units', 'normalized', 'HorizontalAlignment', 'center','Position',[0.72 0.615 0.22 0.05],'fontunits','normalized', 'fontSize', 0.38);
-    
-    if isunix; fontscale = [0.9, 0.85, 0.9, 0.83]; else; fontscale = [1, 1 ,1, 1]; end
+    % Display exact powers of two as 2^N
+    [f,e] = log2(double(tmfc.defaults.maxmem));
+    if f == 0.5 && e >= 1
+        maxmem_str = sprintf('2^%d',e-1);
+    else
+        maxmem_str = num2str(tmfc.defaults.maxmem,17);
+    end
 
-    tmfc_set_S1 = uicontrol(tmfc_set,'Style','text','String', set_str_1,'Units', 'normalized', 'Position',[0.05 0.87 0.90 0.07],'fontunits','normalized','fontSize', 0.245*fontscale(1), 'HorizontalAlignment', 'left','BackgroundColor','w');
-    tmfc_set_S2 = uicontrol(tmfc_set,'Style','text','String', set_str_2,'Units', 'normalized', 'Position',[0.05 0.69 0.90 0.11],'fontunits','normalized','fontSize', 0.16*fontscale(2), 'HorizontalAlignment', 'left','BackgroundColor','w');
-    tmfc_set_S3a = uicontrol(tmfc_set,'Style','text','String', 'Max RAM for GLM estimation (bytes):','Units', 'normalized', 'Position',[0.048 0.61 0.65 0.04],'fontunits','normalized', 'fontSize', 0.46,'HorizontalAlignment', 'left','BackgroundColor','w');%
-    tmfc_set_S3 = uicontrol(tmfc_set,'Style','text','String', set_str_3,'Units', 'normalized', 'Position',[0.05 0.495 0.90 0.11],'fontunits','normalized','fontSize', 0.16*fontscale(3), 'HorizontalAlignment', 'left','BackgroundColor','w');
-    tmfc_set_S4 = uicontrol(tmfc_set,'Style','text','String', set_str_4,'Units', 'normalized', 'Position',[0.39 0.38 0.27 0.11],'fontunits','normalized','fontSize', 0.15*fontscale(3), 'HorizontalAlignment', 'left','BackgroundColor','w');
-    tmfc_set_S5 = uicontrol(tmfc_set,'Style','text','String', set_str_5,'Units', 'normalized', 'Position',[0.05 0.11 0.90 0.20],'fontunits','normalized','fontSize', 0.088*fontscale(4), 'HorizontalAlignment', 'left','BackgroundColor','w');
-    
-    tmfc_copy = tmfc;
+    % Uniform font size relative to the figure height
+    fontSize = 0.018;
+    if isunix; fontSize = 0.9*fontSize; end
+
+    % Main panels
+    tmfc_set_MP1 = uipanel(tmfc_set,'Units', 'normalized','Position',[0.03 0.865 0.94 0.125],'HighlightColor',[0.78 0.78 0.78],'BackgroundColor','w','BorderType', 'line');
+    tmfc_set_MP2 = uipanel(tmfc_set,'Units', 'normalized','Position',[0.03 0.705 0.94 0.15],'HighlightColor',[0.78 0.78 0.78],'BackgroundColor','w','BorderType', 'line');
+    tmfc_set_MP3 = uipanel(tmfc_set,'Units', 'normalized','Position',[0.03 0.445 0.94 0.25],'HighlightColor',[0.78 0.78 0.78],'BackgroundColor','w','BorderType', 'line');
+    tmfc_set_MP4 = uipanel(tmfc_set,'Units', 'normalized','Position',[0.03 0.10 0.94 0.335],'HighlightColor',[0.78 0.78 0.78],'BackgroundColor','w','BorderType', 'line');
+
+    % Drop down menus and edit fields
+    tmfc_set_P1 = uicontrol(tmfc_set,'Style','popupmenu', 'String', set_computing,'Value',tmfc.defaults.parallel+1,'Units', 'normalized', 'Position',[0.048 0.935 0.90 0.045],'fontunits','normalized', 'fontSize', fontSize/0.045, 'FontWeight','bold');
+    tmfc_set_P3 = uicontrol(tmfc_set,'Style','popupmenu', 'String', set_analysis,'Value',tmfc.defaults.analysis,'Units', 'normalized', 'Position',[0.048 0.380 0.90 0.045],'fontunits','normalized', 'fontSize', fontSize/0.045, 'FontWeight','bold');
+
+    tmfc_set_ok = uicontrol(tmfc_set,'Style', 'pushbutton', 'String', 'OK', 'Units', 'normalized', 'Position', [0.3 0.03 0.40 0.05],'FontUnits','normalized','FontSize',fontSize/0.05,'callback', @sync_set);
+    tmfc_set_E1 = uicontrol(tmfc_set,'Style','edit','String', maxmem_str,'Units', 'normalized', 'HorizontalAlignment', 'center','Position',[0.72 0.635 0.22 0.045],'fontunits','normalized', 'fontSize', fontSize/0.05);
+    tmfc_set_E2 = uicontrol(tmfc_set,'Style','edit','String', num2str(tmfc.defaults.nWorkers),'Units', 'normalized', 'HorizontalAlignment', 'center','Position',[0.72 0.790 0.22 0.045],'fontunits','normalized', 'fontSize', fontSize/0.05);
+
+    tmfc_set_S1 = uicontrol(tmfc_set,'Style','text','String', set_str_1,'Units', 'normalized', 'Position',[0.05 0.875 0.90 0.055],'fontunits','normalized','fontSize', fontSize/0.055, 'HorizontalAlignment', 'left','BackgroundColor','w');
+    tmfc_set_S2a = uicontrol(tmfc_set,'Style','text','String', 'Number of workers:','Units', 'normalized', 'Position',[0.048 0.785 0.65 0.04],'fontunits','normalized', 'fontSize', fontSize/0.04, 'FontWeight','bold','HorizontalAlignment', 'left','BackgroundColor','w');
+    tmfc_set_S2 = uicontrol(tmfc_set,'Style','text','String', set_str_2,'Units', 'normalized', 'Position',[0.05 0.71 0.90 0.065],'fontunits','normalized','fontSize', fontSize/0.065, 'HorizontalAlignment', 'left','BackgroundColor','w');
+    tmfc_set_S3a = uicontrol(tmfc_set,'Style','text','String', 'Memory budget (bytes):','Units', 'normalized', 'Position',[0.048 0.630 0.65 0.04],'fontunits','normalized', 'fontSize', fontSize/0.04,'FontWeight','bold','HorizontalAlignment', 'left','BackgroundColor','w');
+    tmfc_set_S3 = uicontrol(tmfc_set,'Style','text','String', set_str_3,'Units', 'normalized', 'Position',[0.05 0.56 0.90 0.065],'fontunits','normalized','fontSize', fontSize/0.065, 'HorizontalAlignment', 'left','BackgroundColor','w');
+    tmfc_set_S4 = uicontrol(tmfc_set,'Style','text','String', set_str_4,'Units', 'normalized', 'Position',[0.05 0.46 0.90 0.105],'fontunits','normalized','fontSize', fontSize/0.105, 'HorizontalAlignment', 'center','BackgroundColor','w');
+    tmfc_set_S5 = uicontrol(tmfc_set,'Style','text','String', set_str_5,'Units', 'normalized', 'Position',[0.05 0.11 0.90 0.265],'fontunits','normalized','fontSize', fontSize/0.265, 'HorizontalAlignment', 'left','BackgroundColor','w');
 
     % Update settings -----------------------------------------------------
-    function sync_set(~,~)        
-        
-    	C_1{1} = get(tmfc_set_P1, 'String');
-        C_1{2} = get(tmfc_set_P1, 'Value');
-        if strcmp(C_1{1}(C_1{2}),'Sequential computing')
-        	set_computing = {'Sequential computing','Parallel computing'};
-        	set(tmfc_set_P1, 'String', set_computing);
-        	tmfc.defaults.parallel = 0;
+    function sync_set(~,~)
 
-        elseif strcmp(C_1{1}(C_1{2}),'Parallel computing')
-            set_computing = {'Parallel computing','Sequential computing'};
-            set(tmfc_set_P1, 'String', set_computing);
-            tmfc.defaults.parallel = 1;
+        % Validate the requested number of workers
+        nWorkers = str2double(strtrim(get(tmfc_set_E2,'String')));
+        if ~isreal(nWorkers) || ~isfinite(nWorkers) || nWorkers < 1 || nWorkers ~= fix(nWorkers)
+            warndlg('Number of workers: Enter a positive integer.','Invalid value','modal');
+            return;
         end
-        clear C_1
 
-
-        C_2{1} = get(tmfc_set_P2, 'String');
-        C_2{2} = get(tmfc_set_P2, 'Value');
-        if strcmp(C_2{1}(C_2{2}), 'Store temporary files for GLM estimation in RAM')
-        	set_storage = {'Store temporary files for GLM estimation in RAM', 'Store temporary files for GLM estimation on disk'};
-            set(tmfc_set_P2, 'String', set_storage);
-            tmfc.defaults.resmem =  true;
-
-        elseif strcmp(C_2{1}(C_2{2}), 'Store temporary files for GLM estimation on disk')
-        	set_storage = {'Store temporary files for GLM estimation on disk','Store temporary files for GLM estimation in RAM'};
-            set(tmfc_set_P2, 'String', set_storage);
-            tmfc.defaults.resmem =  false;
-        end
-        clear C_2
-
+        % Validate the memory budget (allow a number or e.g. 2^32)
         C_3 = strtrim(get(tmfc_set_E1,'String'));
         val = str2double(C_3);
         if isnan(val)
@@ -3285,45 +3369,28 @@ function settings_GUI(~,~,~)
             end
         end
         
-        if ~isnan(val) && isfinite(val) && val > 0
+        if ~isreal(val) || ~isfinite(val) || val <= 0
+            warndlg('Memory budget: Enter a positive number (e.g., 2^34 or 17179869184).','Invalid value','modal');
+            return;
+        end
+
+        % Update settings only after all input values have been validated
+        parallel = get(tmfc_set_P1,'Value')-1;
+        analysis = get(tmfc_set_P3,'Value');
+        if tmfc.defaults.parallel == parallel && ...
+           tmfc.defaults.nWorkers == nWorkers && ...
+           tmfc.defaults.maxmem == val && ...
+           tmfc.defaults.analysis == analysis
+            disp('Settings have not been changed.');
+        else
+            tmfc.defaults.parallel = parallel;
+            tmfc.defaults.nWorkers = nWorkers;
             tmfc.defaults.maxmem = val;
-            set(tmfc_set_E1, 'String', num2str(val));
-        else
-            warndlg('Max RAM: Enter a positive number (e.g., 2^34 or 17179869184).','Invalid value');
-        end
-
-        clear C_3 
-
-        C_4{1} = get(tmfc_set_P3, 'String');
-        C_4{2} = get(tmfc_set_P3, 'Value');
-        if strcmp(C_4{1}(C_4{2}), 'Seed-to-voxel and ROI-to-ROI')
-            set_analysis = {'Seed-to-voxel and ROI-to-ROI','ROI-to-ROI only','Seed-to-voxel only'};
-            set(tmfc_set_P3, 'String', set_analysis);
-            tmfc.defaults.analysis =  1;
-
-        elseif strcmp(C_4{1}(C_4{2}), 'ROI-to-ROI only')
-            set_analysis = {'ROI-to-ROI only','Seed-to-voxel only','Seed-to-voxel and ROI-to-ROI'};
-            set(tmfc_set_P3, 'String', set_analysis);
-            tmfc.defaults.analysis =  2;
-
-        elseif strcmp(C_4{1}(C_4{2}), 'Seed-to-voxel only')
-            set_analysis = {'Seed-to-voxel only','Seed-to-voxel and ROI-to-ROI','ROI-to-ROI only'};
-            set(tmfc_set_P3, 'String', set_analysis);
-            tmfc.defaults.analysis =  3;
-        end
-        clear C_4
-
-        % Comparison 
-        if tmfc_copy.defaults.parallel == tmfc.defaults.parallel && ...
-           tmfc_copy.defaults.maxmem == tmfc.defaults.maxmem && ...
-           tmfc_copy.defaults.resmem == tmfc.defaults.resmem && ...
-           tmfc_copy.defaults.analysis == tmfc.defaults.analysis
-        	disp('Settings have not been changed.');
-        else
-        	disp('Settings have been updated.');
+            tmfc.defaults.analysis = analysis;
+            disp('Settings have been updated.');
         end
         close(tmfc_set);
-    end   
+    end
 end
 
 %% =============================[ Close ]==================================
@@ -3450,61 +3517,56 @@ function tmfc = update_tmfc_progress(tmfc)
                         sess_num = unique([cond_list.sess]);
                     end
 
-                    nSess = length(sess_num);
+                    % Rebuild progress from disk; do not retain stale trial flags
+                    tmfc.subjects(iSub).LSS = struct('session',struct([]));
+                    subdir = fullfile(tmfc.project_path,'LSS_regression',tmfc.subjects(iSub).name);
 
-                    for jSess = 1:nSess
+                    for jSess = 1:length(sess_num)
                         % Trials of interest
-                        nTrial = 0; trial.cond = []; trial.number = [];
+                        condition = struct('trials',{});
                         for kCond = 1:nCond
                             if strcmp(tmfc.session_mode,'repeated') || cond_list(kCond).sess == sess_num(jSess)
-                                nOns = numel(SPM.Sess(sess_num(jSess)).U(cond_list(kCond).number).ons);
-                                nTrial      = nTrial + nOns;
-                                trial.cond   = [trial.cond;   repmat(cond_list(kCond).number, nOns, 1)];
-                                trial.number = [trial.number; (1:nOns)'];
+                                iCond = cond_list(kCond).number;
+                                nTrial = numel(SPM.Sess(sess_num(jSess)).U(iCond).ons);
+                                if nTrial == 0
+                                    continue;
+                                end
+                                condition(iCond).trials = zeros(1,nTrial);
+                                for kTrial = 1:nTrial
+                                    file_name = ['[Run_' num2str(sess_num(jSess)) ']_[Cond_' num2str(iCond) ']_[' ...
+                                        regexprep(char(SPM.Sess(sess_num(jSess)).U(iCond).name(1)),' ','_') ...
+                                        ']_[Trial_' num2str(kTrial) ']'];
+                                    file_name_old = strrep(file_name,'[Run_','[Sess_');
+
+                                    % Require both the GLM batch and the beta image
+                                    if (exist(fullfile(subdir,'GLM_batches',['GLM_' file_name '.mat']),'file') == 2 && ...
+                                        exist(fullfile(subdir,'Betas',['Beta_' file_name '.nii']),'file') == 2) || ...
+                                       (exist(fullfile(subdir,'GLM_batches',['GLM_' file_name_old '.mat']),'file') == 2 && ...
+                                        exist(fullfile(subdir,'Betas',['Beta_' file_name_old '.nii']),'file') == 2)
+                                        condition(iCond).trials(kTrial) = 1;
+                                    else
+                                        LSS_done(iSub) = 0;
+                                    end
+                                end
                             end
                         end
-                        % Check individual trial GLMs
-                        condition = struct(); 
-                        for kTrial = 1:nTrial
-                            file_new = fullfile(tmfc.project_path,'LSS_regression',tmfc.subjects(iSub).name,'GLM_batches', ...
-                                ['GLM_[Run_' num2str(sess_num(jSess)) ']_[Cond_' num2str(trial.cond(kTrial)) ']_[' ...
-                                regexprep(char(SPM.Sess(sess_num(jSess)).U(trial.cond(kTrial)).name(1)),' ','_') ...
-                                ']_[Trial_' num2str(trial.number(kTrial)) '].mat']);
-
-                            file_old = fullfile(tmfc.project_path,'LSS_regression',tmfc.subjects(iSub).name,'GLM_batches', ...
-                                ['GLM_[Sess_' num2str(sess_num(jSess)) ']_[Cond_' num2str(trial.cond(kTrial)) ']_[' ...
-                                regexprep(char(SPM.Sess(sess_num(jSess)).U(trial.cond(kTrial)).name(1)),' ','_') ...
-                                ']_[Trial_' num2str(trial.number(kTrial)) '].mat']);
-
-                            if exist(file_new,'file') || exist(file_old,'file')
-                                condition(trial.cond(kTrial)).trials(trial.number(kTrial)) = 1;
-                            else
-                                condition(trial.cond(kTrial)).trials(trial.number(kTrial)) = 0;
-                                LSS_done(iSub) = 0;
-                            end
+                        % Sessions without selected trials require no LSS GLMs
+                        if ~isempty(condition)
+                            tmfc.subjects(iSub).LSS.session(sess_num(jSess)).condition = condition;
                         end
-                        tmfc.subjects(iSub).LSS.session(sess_num(jSess)).condition = condition;
                     end
-                    clear SPM trial nTrial
+                    clear SPM condition
                 end
-    
-                % Progress across subjects
-                track_LSS = find(LSS_done == 0,1,'first');
 
-                if isempty(track_LSS)
-                    track_LSS = 0;
-                end
-    
-                % GUI update
-                if track_LSS == 0
-                    set(main_GUI.TMFC_GUI_S6,'String',sprintf('%d/%d done',nSub,nSub),'ForegroundColor',[0.219, 0.341, 0.137]);
-                elseif track_LSS == 1
+                % Progress across subjects
+                nDone = sum(LSS_done);
+                if nDone == 0
                     set(main_GUI.TMFC_GUI_S6,'String','Not done','ForegroundColor',[0.773, 0.353, 0.067]);
                 else
-                    set(main_GUI.TMFC_GUI_S6,'String',sprintf('%d/%d done',track_LSS-1,nSub),'ForegroundColor',[0.219, 0.341, 0.137]);
+                    set(main_GUI.TMFC_GUI_S6,'String',sprintf('%d/%d done',nDone,nSub),'ForegroundColor',[0.219, 0.341, 0.137]);
                 end
-    
-                clear cond_list nCond sess_num nSess
+
+                clear cond_list nCond sess_num
             catch 
                 if exist('iSub','var')
                     fprintf(2,'Problem with subject %d: %s\n',iSub,tmfc.subjects(iSub).path);
@@ -3716,31 +3778,6 @@ function tmfc = update_tmfc_progress(tmfc)
 
     try, delete(w); catch, end
     
-    %----------------------------------------------------------------------
-    % Update settings
-    switch tmfc.defaults.parallel
-        case 1
-            set_computing = {'Parallel computing','Sequential computing'};           
-        case 0 
-            set_computing = {'Sequential computing','Parallel computing'};
-    end   
-
-    switch tmfc.defaults.resmem
-        case true
-            set_storage = {'Store temporary files for GLM estimation in RAM', 'Store temporary files for GLM estimation on disk'};
-        case false 
-            set_storage = {'Store temporary files for GLM estimation on disk','Store temporary files for GLM estimation in RAM'};
-    end          
-
-    switch tmfc.defaults.analysis
-        case 1
-            set_analysis = {'Seed-to-voxel and ROI-to-ROI','ROI-to-ROI only','Seed-to-voxel only'};
-        case 2 
-            set_analysis = {'ROI-to-ROI only','Seed-to-voxel only','Seed-to-voxel and ROI-to-ROI'};
-        case 3
-            set_analysis = {'Seed-to-voxel only','Seed-to-voxel and ROI-to-ROI','ROI-to-ROI only'};
-    end
-
     freeze_GUI(0);
 end
 

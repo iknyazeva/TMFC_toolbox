@@ -23,6 +23,7 @@ function pKX = tmfc_gPPI_estimate(SPM,beta_idx,beta_paths,tmfc,fmriData,isRWLS)
 % Copyright (C) 1994-2022 Wellcome Centre for Human Neuroimaging
 % rWLS: Diedrichsen & Shadmehr (2006)
 %
+%
 % TMFC modifications:
 % Copyright (C) 2026 Ruslan Masharipov
 % License: GPL-3.0-or-later

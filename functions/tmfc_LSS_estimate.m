@@ -7,17 +7,15 @@ function tmfc_LSS_estimate(SPM,fmriData,defaults,isRWLS,outNii)
 % Functional data are reused from a run-level cache or streamed in chunks.
 % Temporal non-sphericity is estimated independently for each LSS trial,
 % using SPM ReML or rWLS ReML. Only the first beta image is saved.
-%
-% For the default non-rWLS F-contrast, ESS is computed as rssB - ResSS,
-% where rssB is calculated once per session and cached.
-% For rWLS and custom F-contrasts, ESS is computed directly.
-% ReML estimation, whitening, and beta estimation are performed
-% independently for each trial.
+% For the default non-rWLS F-contrast, ESS = rssB - ResSS, with rssB
+% precomputed once per session by tmfc_LSS.
 %
 % FORMAT tmfc_LSS_estimate(SPM,fmriData,defaults,isRWLS,outNii)
 % SPM      - LSS GLM structure for the current trial
 % fmriData - cached functional data or information for streaming from disk
-% defaults - TMFC defaults (including the ReML threshold ufp)
+% defaults - TMFC defaults (ufp: ReML F-test p-value)
+%            If no voxels pass, ufp is relaxed to 0.05 and then to 1,
+%            skipping thresholds that are not greater than the current one.
 % isRWLS   - true for robust weighted least squares estimation
 % outNii   - output path for the current-trial beta image
 %__________________________________________________________________________
@@ -67,7 +65,6 @@ end
 
 %-Estimate temporal non-sphericity (ReML) for the current trial
 %==========================================================================
-selectedMask = cell(numel(fmriData.blocks),1);
 if ~isfield(xVi,'V')
 
     %-First pass with identity whitening
@@ -83,15 +80,14 @@ if ~isfield(xVi,'V')
         fc = spm_FcUtil('Set','effects of interest','F','iX0',[xX.iB xX.iG],xKXs);
     end
 
-    % Use the cached ESS baseline for the default non-rWLS F-contrast
-    % when the baseline design matches the current trial
+    % Use the precomputed ESS baseline only for the default non-rWLS
+    % F-contrast and an unchanged intercept/nuisance design
     iX0 = [xX.iB xX.iG];
     useRssB = ~isRWLS && ~isfield(xVi,'Fcontrast') && ...
         ~isempty(iX0) && ~isempty(fc(1).c) && ...
         isfield(fmriData,'essBaseline') && ...
         isequaln(fmriData.essBaseline.iX0,iX0) && ...
         isequaln(fmriData.essBaseline.X0,xX.X(:,iX0));
-
     A = [];
     if isempty(fc(1).c)
         trMV = 1;
@@ -99,56 +95,96 @@ if ~isfield(xVi,'V')
         X1o = spm_FcUtil('X1o',fc(1),xKXs);
         trMV = spm_SpUtil('trMV',X1o);
         if ~useRssB
-            % Prepare the projection matrix for direct ESS computation
             pKX0 = spm_sp('x-',xKXs);
             Hsqr = spm_FcUtil('Hsqr',fc(1),xKXs);
             A = Hsqr*pKX0;
         end
     end
     trRV = spm_SpUtil('trRV',xKXs);
-    UF = spm_invFcdf(1-defaults.ufp,[trMV,trRV]);
-    if isRWLS, UF = 0; end  % Disable F-thresholding for rWLS
+    if ~isfield(defaults,'ufp') || isempty(defaults.ufp)
+        UFp = 1;
+    else
+        UFp = defaults.ufp;
+    end
+    validateattributes(UFp,{'numeric'},{'real','finite','scalar','>=',0,'<=',1});
+    disableF = isRWLS || (isfield(xVi,'VM') && ~isempty(xVi.VM));
+    % Relax the F-test threshold if no significant voxels are found.
+    % rWLS and xVi.VM retain the original behavior (UF = 0, no retries).
+    if disableF || (~useRssB && isempty(A))
+        ufp_try = UFp;
+    elseif UFp < 0.05
+        ufp_try = [UFp 0.05 1];
+    elseif UFp < 1
+        ufp_try = [UFp 1];
+    else
+        ufp_try = UFp;
+    end
+
+    %-Optional additional covariance mask
+    %----------------------------------------------------------------------
+    covarianceMask = [];
+    if isfield(xVi,'VM') && ~isempty(xVi.VM)
+        covarianceMask = tmfc_LSS_covariance_mask(xVi.VM,fmriData);
+    end
 
     %-Select voxels and accumulate spatial covariance
     %----------------------------------------------------------------------
-    Cy = zeros(nScan,nScan);
-    nSelected = 0;
-    for b=1:numel(fmriData.blocks)
-        Y = tmfc_LSS_chunk_data(fmriData,b);
-        if isempty(Y), continue; end
-        if fmriData.cached
-            KY = fmriData.blocks(b).KY;
+    for attempt = 1:numel(ufp_try)
+        if disableF
+            UF = 0;
         else
-            KY = spm_filter(xX.K,Y);
+            UF = spm_invFcdf(1-ufp_try(attempt),[trMV,trRV]);
         end
-        ResSS = sum(spm_sp('r',xKXs,KY).^2,1);
-        if useRssB
-            ESS = fmriData.essBaseline.rssB{b} - ResSS;
-            j = ESS/trMV > UF*ResSS/trRV;
-        elseif isempty(A)
-            j = true(1,size(Y,2));
-        else
-            ESS = sum((A*KY).^2,1);
-            j = ESS/trMV > UF*ResSS/trRV;
-        end
-        if ~isRWLS
-            % Restrict the final beta mask to voxels selected for ReML
-            selectedMask{b} = j;
-        end
-        if any(j)
-            weights = sqrt(trRV./ResSS(j));
-            % Avoid unnecessary indexing when all voxels are selected
-            if all(j)
-                Y = bsxfun(@times,Y,weights);
+        Cy = zeros(nScan,nScan);
+        nSelected = 0;
+        for b=1:numel(fmriData.blocks)
+            Y = tmfc_LSS_chunk_data(fmriData,b);
+            if isempty(Y), continue; end
+            if fmriData.cached
+                KY = fmriData.blocks(b).KY;
             else
-                Y = bsxfun(@times,Y(:,j),weights);
+                KY = spm_filter(xX.K,Y);
             end
-            Cy = Cy + Y*Y';
-            nSelected = nSelected + nnz(j);
+            R = spm_sp('r',xKXs,KY);
+            ResSS = sum(R.^2,1);
+            if useRssB
+                ESS = fmriData.essBaseline.rssB{b} - ResSS;
+                j = ESS/trMV > UF*ResSS/trRV;
+            elseif isempty(A)
+                j = true(1,size(Y,2));
+            else
+                ESS = sum((A*KY).^2,1);
+                j = ESS/trMV > UF*ResSS/trRV;
+            end
+            if ~isempty(covarianceMask)
+                j = j & reshape(covarianceMask(fmriData.blocks(b).indices),1,[]);
+            end
+            if any(j)
+                weights = sqrt(trRV./ResSS(j));
+                if all(j)
+                    Y = bsxfun(@times,Y,weights);
+                else
+                    Y = bsxfun(@times,Y(:,j),weights);
+                end
+                Cy = Cy + Y*Y';
+                nSelected = nSelected + nnz(j);
+            end
+        end
+        if nSelected > 0
+            if attempt > 1
+                warning('tmfc_LSS:ReMLFallback', ...
+                    'ReML voxel selection: ufp relaxed from %g to %g (%d voxels) in %s.', ...
+                    UFp,ufp_try(attempt),nSelected,outNii);
+            end
+            break;
+        elseif attempt < numel(ufp_try)
+            warning('tmfc_LSS:ReMLRetry', ...
+                'No ReML voxels at ufp = %g in %s. Retrying with ufp = %g.', ...
+                ufp_try(attempt),outNii,ufp_try(attempt+1));
         end
     end
     if nSelected == 0
-        error('tmfc_LSS:ReMLMask','No voxels selected for trial-wise ReML.');
+        error('tmfc_LSS:ReMLMask','No voxels selected for trial-wise ReML in %s.',outNii);
     end
     Cy = Cy/nSelected;
 
@@ -209,6 +245,7 @@ Vbeta = struct('fname',outNii, ...
 Vbeta = spm_data_hdr_write(Vbeta);
 
 %-Estimate beta coefficients and write the image in chunks
+% ReML F-threshold is used only for Cy, not for the beta analysis mask.
 %==========================================================================
 for b=1:numel(fmriData.blocks)
     ind = fmriData.blocks(b).indices;
@@ -217,11 +254,6 @@ for b=1:numel(fmriData.blocks)
     if ~isempty(ind)
         Y = tmfc_LSS_chunk_data(fmriData,b);
         beta = row*Y;
-        if ~isRWLS && ~isempty(selectedMask{b})
-            valid = selectedMask{b};
-            ind = ind(valid);
-            beta = beta(valid);
-        end
         c(ind-ix(1)+1) = beta(:);
     end
     Vbeta = spm_data_write(Vbeta,c,ix);
@@ -242,4 +274,25 @@ function Y = tmfc_LSS_chunk_data(fmriData,b)
     for j=1:fmriData.nscan
         Y(j,:) = spm_data_read(fmriData.V(j),ix);
     end
+end
+
+%--------------------------------------------------------------------------
+% Additional mask for covariance estimation (NIfTI volumes only)
+%--------------------------------------------------------------------------
+function mask = tmfc_LSS_covariance_mask(VM,fmriData)
+    mask = true(fmriData.dim);
+    for m=1:numel(VM)
+        C = spm_bsplinc(VM(m),[0 0 0 0 0 0]');
+        v = true(fmriData.dim);
+        [x1,x2] = ndgrid(1:fmriData.dim(1),1:fmriData.dim(2));
+        M2 = inv(fmriData.mat\VM(m).mat);
+        for z=1:fmriData.dim(3)
+            y1 = M2(1,1)*x1+M2(1,2)*x2+(M2(1,3)*z+M2(1,4));
+            y2 = M2(2,1)*x1+M2(2,2)*x2+(M2(2,3)*z+M2(2,4));
+            y3 = M2(3,1)*x1+M2(3,2)*x2+(M2(3,3)*z+M2(3,4));
+            v(:,:,z) = spm_bsplins(C,y1,y2,y3,[0 0 0 0 0 0]') > 0;
+        end
+        mask = mask & v;
+    end
+    mask = mask(:);
 end
