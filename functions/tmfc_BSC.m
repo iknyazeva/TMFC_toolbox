@@ -216,7 +216,7 @@ if perform_beta_scrubbing == 1
     missing_FD = false(nSub,1);
 
     for iSub = 1:nSub
-        [FD_i, ok] = tmfc_load_subject_FD(tmfc.subjects(iSub).path);
+        [FD_i, ok] = tmfc_load_subject_FD(tmfc.subjects(iSub));
 
         if ok
             FD(iSub) = FD_i;
@@ -504,9 +504,8 @@ function tmfc_extract_betas(tmfc,ROI_set_number,ROIs,nROI,nCond,cond_list,XYZ,iX
         iSess = cond_list(jCond).sess;
         iU    = cond_list(jCond).number;
 
-        RT   = SPM.xY.RT;
-        tEnd = (SPM.nscan(iSess)-1)*RT;
-        tMax = tEnd - 8;  % seconds before end to exclude
+        RT = SPM.xY.RT;
+        runScans = tmfc_BSC_run_scans(SPM,iSess);
 
         ons = SPM.Sess(iSess).U(iU).ons;
 
@@ -517,7 +516,7 @@ function tmfc_extract_betas(tmfc,ROI_set_number,ROIs,nROI,nCond,cond_list,XYZ,iX
             ons_sec = ons;
         end
 
-        keep = (ons_sec >= 0) & (ons_sec <= tMax);
+        keep = tmfc_BSC_keep_trials(ons_sec,RT,runScans);
         trial_idx = find(keep);
         trial_onsets_sec = ons_sec(keep);
 
@@ -558,12 +557,12 @@ function tmfc_extract_betas(tmfc,ROI_set_number,ROIs,nROI,nCond,cond_list,XYZ,iX
 
         % Beta scrubbing flags for loaded trials
         if perform_beta_scrubbing == 1
-            flagged_beta = tmfc_flag_betas_from_FD(FD_subject.Sess(iSess).FD_ts,trial_onsets_sec,RT,beta_scrubbing_options);
+            flagged_beta = tmfc_flag_betas_from_FD(FD_subject.Sess(iSess).FD_ts,trial_onsets_sec,RT,beta_scrubbing_options,runScans);
         else
             flagged_beta = zeros(length(trial_idx),1);
         end
 
-        clear iSess iU RT tEnd tMax ons ons_sec keep kk kTrial
+        clear iSess iU RT runScans ons ons_sec keep kk kTrial
 
         % Remove NaN columns (voxels outside brain)
         tmp_betas = betas;
@@ -762,8 +761,7 @@ function tmfc_extract_betas_repeated(tmfc,ROI_set_number,ROIs,nROI,nCond,cond_li
 
             % Exclude edge trials (onset < 0s or onset > end-8s)
             RT = SPM.xY.RT;
-            tEnd = (SPM.nscan(iSess)-1)*RT;
-            tMax = tEnd - 8;
+            runScans = tmfc_BSC_run_scans(SPM,iSess);
 
             ons = SPM.Sess(iSess).U(iU).ons;
 
@@ -773,7 +771,7 @@ function tmfc_extract_betas_repeated(tmfc,ROI_set_number,ROIs,nROI,nCond,cond_li
                 ons_sec = ons;
             end
 
-            keep = (ons_sec >= 0) & (ons_sec <= tMax);
+            keep = tmfc_BSC_keep_trials(ons_sec,RT,runScans);
             trial_idx = find(keep);
             trial_onsets_sec = ons_sec(keep);
 
@@ -810,7 +808,7 @@ function tmfc_extract_betas_repeated(tmfc,ROI_set_number,ROIs,nROI,nCond,cond_li
             % Beta scrubbing flags
             if perform_beta_scrubbing == 1
                 flagged_beta = tmfc_flag_betas_from_FD( ...
-                    FD_subject.Sess(iSess).FD_ts,trial_onsets_sec,RT,beta_scrubbing_options);
+                    FD_subject.Sess(iSess).FD_ts,trial_onsets_sec,RT,beta_scrubbing_options,runScans);
             else
                 flagged_beta = zeros(length(trial_idx),1);
             end
@@ -1062,12 +1060,12 @@ end
 
 % =========================================================================
 % Load existing FD.mat
-function [FD_subject, ok] = tmfc_load_subject_FD(SPM_path)
+function [FD_subject, ok] = tmfc_load_subject_FD(subject)
 
     FD_subject = tmfc_empty_FD();
     ok = false;
 
-    FD_path = fullfile(tmfc_get_TMFC_denoise_dir(SPM_path),'FD.mat');
+    FD_path = fullfile(tmfc_get_TMFC_denoise_dir(subject.path),'FD.mat');
 
     if ~exist(FD_path,'file')
         return
@@ -1085,25 +1083,59 @@ function [FD_subject, ok] = tmfc_load_subject_FD(SPM_path)
         return
     end
 
-    sub_FD_mean = nan(1,length(FD_loaded.Sess));
-    sub_FD_max  = nan(1,length(FD_loaded.Sess));
-
-    for jSess = 1:length(FD_loaded.Sess)
-
-        if ~isfield(FD_loaded.Sess(jSess),'FD_ts') || isempty(FD_loaded.Sess(jSess).FD_ts)
+    % Use subject metadata if available
+    if isfield(subject,'nScan') && isnumeric(subject.nScan) && ...
+            isreal(subject.nScan) && ~isempty(subject.nScan) && isvector(subject.nScan) && ...
+            all(isfinite(subject.nScan(:)) & subject.nScan(:) > 0 & mod(subject.nScan(:),1) == 0) && ...
+            isfield(subject,'nSess') && isnumeric(subject.nSess) && ...
+            isreal(subject.nSess) && isscalar(subject.nSess) && ...
+            isfinite(subject.nSess) && subject.nSess > 0 && mod(subject.nSess,1) == 0
+        nScan = double(subject.nScan(:)');
+        nSess = double(subject.nSess);
+    else
+        SPM = load(subject.path,'SPM');
+        SPM = SPM.SPM;
+        nScan = double(SPM.nscan(:)');
+        nSess = numel(SPM.Sess);
+        if numel(nScan) ~= nSess
+            nScan = tmfc_BSC_run_scans(SPM,1);
+        end
+    end
+    isConcat = numel(nScan) ~= nSess;
+    fd = cell(1,numel(FD_loaded.Sess));
+    for jSess = 1:numel(fd)
+        if ~isfield(FD_loaded.Sess(jSess),'FD_ts') || ...
+                ~isnumeric(FD_loaded.Sess(jSess).FD_ts) || ...
+                ~isvector(FD_loaded.Sess(jSess).FD_ts)
             return
         end
-
-        FD_subject.Sess(jSess).FD_ts = FD_loaded.Sess(jSess).FD_ts(:);
-        FD_subject.Sess(jSess).FD_mean = mean(FD_subject.Sess(jSess).FD_ts);
-        FD_subject.Sess(jSess).FD_max  = max(FD_subject.Sess(jSess).FD_ts);
-
-        sub_FD_mean(jSess) = FD_subject.Sess(jSess).FD_mean;
-        sub_FD_max(jSess)  = FD_subject.Sess(jSess).FD_max;
+        fd{jSess} = FD_loaded.Sess(jSess).FD_ts(:);
     end
 
-    FD_subject.FD_mean = mean(sub_FD_mean);
-    FD_subject.FD_max  = max(sub_FD_max);
+    % Accept FD stored per SPM session or per original run
+    if isConcat
+        if nSess ~= 1
+            error('Invalid concatenated GLM scan counts.');
+        end
+        runScans = nScan;
+        if numel(fd) == numel(runScans) && isequal(cellfun(@numel,fd),runScans)
+            fd = {vertcat(fd{:})};
+        end
+        if numel(fd) ~= 1 || numel(fd{1}) ~= sum(runScans)
+            return
+        end
+        fd{1}([1 1+cumsum(runScans(1:end-1))]) = 0;
+    elseif numel(fd) ~= nSess || ~isequal(cellfun(@numel,fd),nScan)
+        return
+    end
+
+    for jSess = 1:nSess
+        FD_subject.Sess(jSess).FD_ts = fd{jSess};
+        FD_subject.Sess(jSess).FD_mean = mean(fd{jSess});
+        FD_subject.Sess(jSess).FD_max = max(fd{jSess});
+    end
+    FD_subject.FD_mean = mean([FD_subject.Sess.FD_mean]);
+    FD_subject.FD_max = max([FD_subject.Sess.FD_max]);
 
     ok = true;
 end
@@ -1149,6 +1181,8 @@ function FD_subject = tmfc_calculate_subject_FD(SPM_path,motion_options)
 
         HMP = SPM.Sess(jSess).C.C(:,[options.translation_idx options.rotation_idx]);
         HMP_diff = [zeros(1,6); diff(HMP)];
+        runScans = tmfc_BSC_run_scans(SPM,jSess);
+        HMP_diff(1+cumsum(runScans(1:end-1)),:) = 0;
 
         HMP_diff_xyz = HMP_diff(:,1:3);
         HMP_diff_rot = HMP_diff(:,4:6);
@@ -1174,15 +1208,42 @@ function FD_subject = tmfc_calculate_subject_FD(SPM_path,motion_options)
 end
 
 % =========================================================================
+% Scan counts of the original runs within an SPM session
+function runScans = tmfc_BSC_run_scans(SPM,iSess)
+    if numel(SPM.nscan) ~= numel(SPM.Sess)
+        runScans = double(SPM.nscan(:)');
+        if numel(SPM.Sess) ~= 1 || sum(runScans) ~= numel(SPM.Sess(iSess).row)
+            error('Invalid concatenated GLM scan counts.');
+        end
+    else
+        runScans = numel(SPM.Sess(iSess).row);
+    end
+end
+
+% =========================================================================
+% Exclude trials within 8 seconds of each original run end
+function keep = tmfc_BSC_keep_trials(ons_sec,RT,runScans)
+    tStart = [0 cumsum(runScans(1:end-1))]*RT;
+    tMax = (cumsum(runScans)-1)*RT - 8;
+    keep = false(size(ons_sec));
+    for jRun = 1:numel(runScans)
+        keep = keep | (ons_sec >= tStart(jRun) & ons_sec <= tMax(jRun));
+    end
+end
+
+% =========================================================================
 % Flag beta values based on FD in post-onset time window
-function flagged_beta = tmfc_flag_betas_from_FD(FD_ts,trial_onsets_sec,RT,beta_scrubbing_options)
+function flagged_beta = tmfc_flag_betas_from_FD(FD_ts,trial_onsets_sec,RT,beta_scrubbing_options,runScans)
 
     flagged_beta = zeros(length(trial_onsets_sec),1);
     scan_times = (0:length(FD_ts)-1)' * RT;
+    runEnds = cumsum(runScans)*RT;
 
     for kTrial = 1:length(trial_onsets_sec)
         t1 = trial_onsets_sec(kTrial);
-        t2 = t1 + beta_scrubbing_options.time_window;
+        jRun = find(t1 < runEnds,1);
+        if isempty(jRun) || t1 < 0, continue; end
+        t2 = min(t1 + beta_scrubbing_options.time_window,runEnds(jRun)-RT);
 
         idx = find(scan_times >= t1 & scan_times <= t2);
 

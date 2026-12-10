@@ -1,9 +1,10 @@
-function tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths,add_type)
+function tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths,add_type,metadata)
 
 % ========= Task-Modulated Functional Connectivity (TMFC) toolbox =========
 %
 % FORMAT tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths)
 % FORMAT tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths,add_type)
+% FORMAT tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths,add_type,metadata)
 %
 %   Inputs:
 %   tmfc            - TMFC project structure
@@ -12,6 +13,8 @@ function tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths,add_type)
 %   add_type        - Subject addition type:
 %                     1 - compatible with current session mode
 %                     2 - requires strict -> repeated conversion
+%   metadata        - Optional subject metadata (nScan, nVox, nSess, nTrials)
+%                     One structure per new subject, in the order of SPM_paths
 %
 %   Output:
 %   tmfc            - Updated TMFC project structure
@@ -39,6 +42,13 @@ end
 
 if length(SPM_paths) ~= length(subject_paths)
     error('SPM_paths and subject_paths must contain the same number of subjects.');
+end
+
+if nargin < 5 || isempty(metadata)
+    metadata = [];
+elseif ~isstruct(metadata) || numel(metadata) ~= numel(SPM_paths) || ...
+        ~all(isfield(metadata,{'nScan','nVox','nSess','nTrials'}))
+    error('metadata must contain one subject metadata structure for each new subject.');
 end
 
 nSub_old = length(tmfc.subjects);
@@ -339,6 +349,40 @@ for iSub = 1:length(SPM_paths)
 
     % Subject path
     tmfc.subjects(iNew).path = SPM_paths{iSub};
+
+    % Subject metadata
+    if isempty(metadata)
+        % Backward compatibility: obtain metadata when not supplied
+        meta = struct('nScan',[],'nVox',[],'nSess',[],'nTrials',[]);
+        try
+            SPM = load(SPM_paths{iSub},'SPM').SPM;
+            meta.nScan = SPM.nscan(:)';
+            meta.nSess = numel(SPM.Sess);
+            if isfield(SPM,'xVol')
+                if isfield(SPM.xVol,'S') && isnumeric(SPM.xVol.S) && isreal(SPM.xVol.S) && ...
+                        isscalar(SPM.xVol.S) && isfinite(SPM.xVol.S) && ...
+                        SPM.xVol.S > 0 && SPM.xVol.S == fix(SPM.xVol.S)
+                    meta.nVox = SPM.xVol.S;
+                elseif isfield(SPM.xVol,'XYZ')
+                    meta.nVox = size(SPM.xVol.XYZ,2);
+                end
+            end
+            counts = cell(1,meta.nSess);
+            for iSess = 1:meta.nSess
+                counts{iSess} = arrayfun(@(u) numel(u.ons),SPM.Sess(iSess).U);
+            end
+            meta.nTrials = counts;
+        catch
+            % Missing metadata do not invalidate the subject
+        end
+        clear SPM
+    else
+        meta = metadata(iSub);
+    end
+    tmfc.subjects(iNew).nScan = meta.nScan;
+    tmfc.subjects(iNew).nVox = meta.nVox;
+    tmfc.subjects(iNew).nSess = meta.nSess;
+    tmfc.subjects(iNew).nTrials = meta.nTrials;
 
     % Subject name
     if strcmp(tmfc.subject_naming,'original')
