@@ -1058,7 +1058,7 @@ function roi_beta = tmfc_gPPI_one_roi(tmfc,ROI_set_number,iSub,jROI,SPM,PPI_num,
         if ~isRWLS && isfield(SPM.xX,'W')
             SPM.xX = rmfield(SPM.xX,'W');
         end
-        if ~isRWLS && isfield(SPM.xVi,'V')
+        if ~isRWLS && isfield(SPM.xVi,'V') && ~any(strcmpi(SPM.xVi.form,{'i.i.d','none'}))
             SPM.xVi = rmfield(SPM.xVi,'V');
         end
         [pKX,W] = tmfc_gPPI_estimate(SPM,[],{},tmfc,fmriData,isRWLS);
