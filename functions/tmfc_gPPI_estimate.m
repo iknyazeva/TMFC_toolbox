@@ -1,4 +1,4 @@
-function pKX = tmfc_gPPI_estimate(SPM,beta_idx,beta_paths,tmfc,fmriData,isRWLS)
+function [pKX,W] = tmfc_gPPI_estimate(SPM,beta_idx,beta_paths,tmfc,fmriData,isRWLS)
 
 %--------------------------------------------------------------------------
 % Estimate gPPI GLM and save selected PPI beta images
@@ -17,6 +17,7 @@ function pKX = tmfc_gPPI_estimate(SPM,beta_idx,beta_paths,tmfc,fmriData,isRWLS)
 % fmriData   - subject-level functional data cache (optional)
 % isRWLS     - use robust weighted least squares (optional)
 % pKX        - pseudoinverse of the filtered and whitened design matrix
+% W          - Whitening matrix of the current gPPI GLM
 %__________________________________________________________________________
 %
 % Original SPM code: Karl Friston & Guillaume Flandin

@@ -666,25 +666,26 @@ function ok = tmfc_gPPI_FIR_one_sub(tmfc,ROI_set_number,iSub,cond_list,nCond,nRO
     need_Y = tmfc.defaults.analysis == 1 || tmfc.defaults.analysis == 2;
     Y = [];
     for kSess = 1:nSess
-        KWY = [];
+        Yraw_sess = [];
         for jROI = 1:nROI
             VOI = fullfile(tmfc.project_path,'ROI_sets',tmfc.ROI_set(ROI_set_number).set_name,'VOIs', ...
                 tmfc.subjects(iSub).name,['VOI_' tmfc.ROI_set(ROI_set_number).ROIs(jROI).name '_' num2str(sess_num(kSess)) '.mat']);
             tmp = load(VOI);
-            if isfield(tmp,'Yraw')
-                VOI_Yraw{kSess,jROI} = tmp.Yraw;
-            else
-                VOI_Yraw{kSess,jROI} = tmp.Y;     % Backward compatibility: old VOI files contain only Y
+            if ~isfield(tmp,'Yraw')
+                error(['The VOI file does not contain Yraw.\n' ...
+                    'Please repeat VOI extraction using the latest version of the TMFC toolbox.\n' ...
+                    'File: %s'],VOI);
             end
+            VOI_Yraw{kSess,jROI} = tmp.Yraw;
             if need_Y
-                KWY(:,jROI) = tmp.Y;              % Filtered and whitened data
+                Yraw_sess(:,jROI) = tmp.Yraw;  % Unfiltered and unwhitened data
             end
             clear VOI tmp
         end
         if need_Y
-            Y = [Y; KWY];
+            Y = [Y; Yraw_sess];
         end
-        clear KWY
+        clear Yraw_sess
     end
 
     % Specify gPPI-FIR GLM batches
@@ -1058,7 +1059,7 @@ function roi_beta = tmfc_gPPI_FIR_one_roi(tmfc,ROI_set_number,iSub,jROI,SPM,PPI_
         if ~isRWLS && isfield(SPM.xVi,'V')
             SPM.xVi = rmfield(SPM.xVi,'V');
         end
-        pKX = tmfc_gPPI_estimate(SPM,[],{},tmfc,fmriData,isRWLS);
+        [pKX,W] = tmfc_gPPI_estimate(SPM,[],{},tmfc,fmriData,isRWLS);
 
     % Seed-to-voxel  
     %----------------------------------------------------------------------
@@ -1078,7 +1079,7 @@ function roi_beta = tmfc_gPPI_FIR_one_roi(tmfc,ROI_set_number,iSub,jROI,SPM,PPI_
             mean_paths{c} = tmfc_gPPI_FIR_tmp_path(mean_paths{c});
         end
         % Estimate
-        pKX = tmfc_gPPI_estimate(SPM,beta_idx,beta_paths,tmfc,fmriData,isRWLS);
+        [pKX,W] = tmfc_gPPI_estimate(SPM,beta_idx,beta_paths,tmfc,fmriData,isRWLS);
         % Mean over runs (session_mode = 'repeated')
         for c = 1:numel(mean_paths)
             if isempty(mean_paths{c}), continue; end
@@ -1097,7 +1098,7 @@ function roi_beta = tmfc_gPPI_FIR_one_roi(tmfc,ROI_set_number,iSub,jROI,SPM,PPI_
     % ROI-to-ROI
     %----------------------------------------------------------------------
     if tmfc.defaults.analysis == 1 || tmfc.defaults.analysis == 2
-        roi_beta = pKX*Y;
+        roi_beta = pKX*spm_filter(SPM.xX.K,W*Y);
     end
 end
 
